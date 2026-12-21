@@ -866,3 +866,67 @@ alter table public.portal_proposals add column if not exists scope_group text;
 alter table public.portal_proposals add column if not exists scope_label text;
 create index if not exists portal_proposals_scope_group_idx
   on public.portal_proposals (scope_group) where scope_group is not null;
+
+-- == The staff-event outbox (2026-12-21, #974 on the proposal tool, notifications rework) =======
+--
+-- One row per thing staff need to hear about (staff_events.py), written where it happens, with
+-- its actor (customer, staff or system), when it really happened and the people this portal
+-- already emailed about it. The proposal tool pulls the rows after its cursor with the service
+-- token (GET /api/admin/staff-events) instead of diffing the pipeline against a snapshot, which is
+-- what said "Approved" on a staff reopen and "sent" on a restore. `event_key` makes a retry a
+-- no-op. No foreign key: a row is history, and outlives the proposal it is about. Rows the tool's
+-- cursor passed 30 days ago are deleted (POST /api/admin/staff-events/prune).
+--
+-- Grant AND policy, together, for the reason portal_proposal_views above gives. This file never
+-- applies on staging (the portal_app lines roll the whole apply back there), so the ship step
+-- applies these statements by hand, minus the portal_app lines.
+create table if not exists public.portal_staff_events (
+  id           bigint generated always as identity primary key,
+  event_type   text not null,
+  proposal_id  text not null,
+  occurred_at  timestamptz not null default now(),
+  actor_kind   text not null default 'system' check (actor_kind in ('customer','staff','system')),
+  actor_email  text,
+  detail       jsonb not null default '{}'::jsonb,
+  emailed      jsonb not null default '[]'::jsonb,
+  event_key    text unique,
+  created_at   timestamptz not null default now()
+);
+create index if not exists portal_staff_events_created_idx
+  on public.portal_staff_events (created_at);
+alter table public.portal_staff_events enable row level security;
+grant select, insert, update, delete on public.portal_staff_events to portal_app;
+drop policy if exists portal_app_rw on public.portal_staff_events;
+create policy portal_app_rw on public.portal_staff_events
+  for all to portal_app using (true) with check (true);
+
+-- == The held-email queue (2026-12-21, for #976 on the proposal tool: quiet hours) ==============
+--
+-- A staff email that must wait (a Customer's message between 8 PM and 7 AM Central goes out at
+-- 7 AM) is kept here, not in memory, so it survives a restart, attachments included (the approval
+-- email carries the signed contract): `attachments` is [{"name", "content_b64"}]. Customer emails
+-- are never held. Created now with the outbox so both databases take one hand-applied change;
+-- the code that fills and drains it ships with #976.
+create table if not exists public.portal_held_emails (
+  id           bigint generated always as identity primary key,
+  step         text not null,
+  proposal_id  text,
+  to_email     text not null,
+  subject      text not null,
+  html         text not null,
+  reply_to     text,
+  headers      jsonb not null default '{}'::jsonb,
+  attachments  jsonb not null default '[]'::jsonb,
+  hold_until   timestamptz not null,
+  sent_at      timestamptz,
+  attempts     int not null default 0,
+  last_error   text,
+  created_at   timestamptz not null default now()
+);
+create index if not exists portal_held_emails_due_idx
+  on public.portal_held_emails (hold_until) where sent_at is null;
+alter table public.portal_held_emails enable row level security;
+grant select, insert, update, delete on public.portal_held_emails to portal_app;
+drop policy if exists portal_app_rw on public.portal_held_emails;
+create policy portal_app_rw on public.portal_held_emails
+  for all to portal_app using (true) with check (true);

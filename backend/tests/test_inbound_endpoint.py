@@ -396,3 +396,18 @@ def test_a_forged_customer_from_is_not_posted_by_a_sender_match(env, monkeypatch
     assert env["messages"] == []
     (fwd,) = env["sends"]
     assert "UNVERIFIED SENDER" in fwd["html"]
+
+
+# ── the staff-event outbox (#974) ────────────────────────────────────────────
+def test_a_verified_customer_reply_is_one_message_row_keyed_on_the_email(env, outbox):
+    post(env, [f"{TOKEN}@{PRIMARY}"], CUSTOMER)
+    assert [(e["event_type"], e["actor_email"], e["event_key"]) for e in outbox] == [
+        ("customer_message", CUSTOMER, "email:em_test_1")]
+    assert outbox[0]["detail"] == {"source": "email", "author": CUSTOMER}
+    assert outbox[0]["emailed"] == ["bids@wetreadwell.com"]
+
+
+def test_an_out_of_office_and_an_unverified_sender_write_nothing(env, outbox):
+    post(env, [f"{TOKEN}@{PRIMARY}"], CUSTOMER, subject="Automatic reply: away")
+    post(env, [f"{TOKEN}@{PRIMARY}"], "stranger@elsewhere.com")
+    assert outbox == []

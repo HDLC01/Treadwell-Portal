@@ -31,7 +31,9 @@ def issue_deposit_invoice(proposal_row: dict, project_name: str,
                           amount: float | None = None,
                           overrides: dict | None = None,
                           new_number: bool = False,
-                          send_email: bool = True) -> dict:
+                          send_email: bool = True,
+                          actor_kind: str = "system",
+                          actor_email: str | None = None) -> dict:
     """Issue the deposit invoice: mint the number, generate the PDF, post it to
     the chat thread, and email it to every recipient with the PDF attached.
 
@@ -42,6 +44,9 @@ def issue_deposit_invoice(proposal_row: dict, project_name: str,
     `amount` overrides the stored 25% auto-calc (staff may adjust). Raises on
     failure; callers decide whether that's fatal.
     Returns {"amount", "invoice_no"}.
+
+    `actor_kind` is who issued it, for the staff-event outbox (#974): "system" for the automatic
+    invoice on approval, "staff" (with `actor_email`) for a resend from the drawer.
     """
     import db
     import email_sender
@@ -106,6 +111,12 @@ def issue_deposit_invoice(proposal_row: dict, project_name: str,
         meta={"amount": amount, "invoice_no": invoice_no, "reference": reference},
     )
     db.set_deposit_requested(pid)
+    import staff_events
+    staff_events.record(pid, "deposit_invoice_issued", actor_kind=actor_kind,
+                        actor_email=actor_email,
+                        detail={"invoice_no": invoice_no, "amount": amount,
+                                "how": "resend" if actor_kind == "staff" else "automatic"},
+                        key=f"invoice:{pid}:{invoice_no}")
 
     if not send_email:
         # A COMBINED APPROVAL (main.api_approve_several) sends ONE email per customer listing every

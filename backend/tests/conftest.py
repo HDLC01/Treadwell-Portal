@@ -130,6 +130,28 @@ def _no_notify_roster(request, monkeypatch):
     monkeypatch.setattr(db, "list_notify_overrides", lambda pid: [], raising=False)
 
 
+# ── the staff-event outbox (#974) ────────────────────────────────────────────
+# Every test that drives a Customer step or a staff action would otherwise try to INSERT into
+# portal_staff_events. Here the one write (staff_events._write) appends to a list instead, which
+# the `outbox` fixture hands to the tests that assert on it. Tests marked `realdb` write for real.
+_OUTBOX: list = []
+
+
+@pytest.fixture(autouse=True)
+def _outbox_in_memory(request, monkeypatch):
+    _OUTBOX.clear()
+    if "realdb" in request.keywords:
+        return
+    import staff_events
+    monkeypatch.setattr(staff_events, "_write", lambda row: _OUTBOX.append(dict(row)))
+
+
+@pytest.fixture
+def outbox():
+    """The outbox rows written so far in this test, oldest first."""
+    return _OUTBOX
+
+
 # ── when automatic follow-ups were activated ─────────────────────────────────
 # Since 2026-10-29 every follow-up step's clock starts no earlier than the activation moment
 # (followup_rules, "THE CLOCK STARTS AT ACTIVATION"), and the first enabled tick RECORDS it. Every

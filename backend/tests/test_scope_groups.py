@@ -162,6 +162,14 @@ def test_a_sibling_publish_sends_no_customer_email_of_its_own(publish):
     assert calls["notify"] == []
 
 
+def test_a_sibling_publish_writes_no_sent_row(publish, outbox):
+    """#974: a scope is "sent" at its group's combined email, never at its own publish."""
+    go, _, state = publish
+    state["draft"]["scope_group"] = {"id": GID, "label": "Lab 1"}
+    assert go().status_code == 200
+    assert outbox == []
+
+
 def test_a_malformed_scope_group_is_refused_before_anything_is_written(publish):
     """Ignoring it would quietly fall back to a normal publish, emailing this scope alone."""
     go, calls, state = publish
@@ -265,6 +273,21 @@ def test_the_send_marks_every_scope_sent_and_starts_the_chase(group):
     assert "cust@acme.com" not in n["body"], "the success email names the customer's address"
     assert sorted(m["pid"] for m in calls["messages"]) == ["d-break", "d-lab1", "d-lab2"]
     assert all(m["meta"].get("internal") is True for m in calls["messages"])
+
+
+def test_the_combined_send_writes_one_sent_row_per_scope_it_reached(group, outbox):
+    """#974: each scope gets its own "sent", written at the combined email, by the staff member who
+    pressed it. A send that reached nobody writes none; its successful retry writes them then."""
+    go, _, state = group
+    state["send_ok"] = lambda to: False
+    go(by="rj@wetreadwell.com")
+    assert outbox == [], "a combined send that reached nobody wrote a sent row"
+    state["send_ok"] = lambda to: True
+    go(by="rj@wetreadwell.com")
+    assert sorted((e["proposal_id"], e["event_type"]) for e in outbox) == [
+        ("d-break", "proposal_sent"), ("d-lab1", "proposal_sent"), ("d-lab2", "proposal_sent")]
+    assert all(e["actor_kind"] == "staff" and e["actor_email"] == "rj@wetreadwell.com"
+               and e["detail"]["scope_group"] == GID for e in outbox)
 
 
 def test_refuses_and_reports_when_a_scope_is_not_published_yet(group):

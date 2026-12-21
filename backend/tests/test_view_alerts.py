@@ -417,3 +417,16 @@ def test_an_unnamed_reader_gets_a_sentence_we_would_show_the_customer(portal, em
     _view(portal)
     assert portal.calls["cards"][0]["body"] == "The customer opened the proposal."
     assert "None" not in portal.calls["notify"][0]["body"]
+
+
+# ── the staff-event outbox (#974) ────────────────────────────────────────────
+def test_the_first_view_is_one_opened_row_and_a_new_revision_is_another(portal, outbox):
+    _view(portal)
+    _view(portal)                                   # a left-open tab: no second row
+    assert [(e["event_type"], e["detail"]["revision_no"]) for e in outbox] == [
+        ("proposal_opened", 2)]
+    assert outbox[0]["actor_kind"] == "customer"
+    assert outbox[0]["actor_email"] == "kevin.stucky@printingco.com"
+    portal.row.update(proposal_status="sent", current_revision_no=3)   # a revision went out
+    _view(portal)
+    assert [e["detail"]["revision_no"] for e in outbox] == [2, 3]

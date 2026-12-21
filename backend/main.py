@@ -43,6 +43,7 @@ import proposals
 import ratelimit
 import scope_groups
 import signing
+import staff_events
 import uploads
 
 logging.basicConfig(level=logging.INFO)
@@ -1223,7 +1224,7 @@ async def api_post_question(token: str, request: Request) -> JSONResponse:
         return _json({"ok": False, "error": "empty"}, 400)
     who = _session_email(request)
     row = db.add_message(p["proposal_id"], "customer", who, text, msg_type="text")
-    email_sender.notify_team(
+    emailed = email_sender.notify_team(
         f"New proposal question — {p.get('project_name')}",
         f"<p><strong>{html.escape(who or '')}</strong> asked a question on "
         f"<strong>{html.escape(p.get('project_name') or '')}</strong>:</p>"
@@ -1239,6 +1240,11 @@ async def api_post_question(token: str, request: Request) -> JSONResponse:
         # nor anybody who could answer it. A per-project mute still wins.
         assigned_estimator=p.get("assigned_estimator"),
     )
+    # The bell's line (#974): who wrote it, and who this email already reached.
+    staff_events.record(p["proposal_id"], "customer_message", actor_kind="customer",
+                        actor_email=who, detail={"source": "chat", "author": who},
+                        emailed=emailed or (),
+                        key=f"msg:{(row or {}).get('id')}" if (row or {}).get("id") else None)
     # `who` is this session, and this row is theirs — but route it through the same serializer
     # so the shape the client appends matches the shape it polls. Easy one to miss.
     return _json({"ok": True, "question": _q(row), "message": _customer_msg(row, who)})
@@ -1392,12 +1398,13 @@ def _alert_first_view(p: dict, who: Optional[str]) -> None:
                        msg_type="system", meta={"view": True, "internal": True})
     except Exception as exc:  # noqa: BLE001
         log.warning("could not post the view card for %s: %s", p["proposal_id"], exc)
+    emailed: list = []
     try:
         # The SAME kwargs the send confirmation passes, so this inherits the whole resolution
         # rather than growing a second opinion about who hears from a project: the enabled
         # roster, this project's adds and mutes, the assigned estimator folded in, mutes winning.
         # Naming no address in the body, for the reason recorded on the send confirmation.
-        email_sender.notify_team(
+        emailed = email_sender.notify_team(
             f"Proposal opened — {project}",
             f"<p><strong>{html.escape(name)}</strong> opened the proposal for "
             f"<strong>{html.escape(project)}</strong>.</p>",
@@ -1409,6 +1416,11 @@ def _alert_first_view(p: dict, who: Optional[str]) -> None:
         )
     except Exception as exc:  # noqa: BLE001
         log.warning("view notification failed for %s: %s", p["proposal_id"], exc)
+    # Once per send, like the card above: a new revision makes it news again (#974).
+    staff_events.record(p["proposal_id"], "proposal_opened", actor_kind="customer",
+                        actor_email=who_clean or None,
+                        detail={"revision_no": p.get("current_revision_no")},
+                        emailed=emailed or ())
 
 
 @app.post("/api/portal/{token}/approve")
@@ -1582,7 +1594,7 @@ async def api_approve(token: str, request: Request) -> JSONResponse:
         _post_contract_to_thread(p["proposal_id"], contract_atts[0][0], contract_atts[0][1])
 
     deposit_due = p.get("deposit_required") is not False
-    email_sender.notify_team(
+    emailed = email_sender.notify_team(
         f"Proposal APPROVED — {shown_name}",
         f"<p><strong>{html.escape(name)}</strong>{(', ' + html.escape(title)) if title else ''} approved "
         f"<strong>{html.escape(option_summary)}</strong> at <strong>${total:,.2f}</strong> on {approved_date}"
@@ -1599,6 +1611,11 @@ async def api_approve(token: str, request: Request) -> JSONResponse:
         token=p.get("token"), project=p.get("project_name"),
         attachments=contract_atts,
     )
+    staff_events.record(p["proposal_id"], "proposal_approved", actor_kind="customer",
+                        actor_email=approver,
+                        detail={"name": name, "options": option_summary, "total": float(total)},
+                        emailed=emailed or (),
+                        key=f"approved:{p['proposal_id']}:{revision_no or 0}")
     # Confirm the approval to the customer in writing. They'd just committed to a
     # price and heard nothing back except (later) an invoice.
     _notify_customer(
@@ -2407,8 +2424,19 @@ def _after_batch(items: list[dict], ids: dict, batch: dict, *, name: str, title:
         # except that its email is this batch's one email instead of one of its own.
         it["invoice"] = automations.request_deposit(p, project_name, send_email=False) or {}
 
-    _notify_staff_batch(items, name=name, title=title, approver=approver,
-                        approved_date=approved_date, siblings_html=siblings_html)
+    reached = _notify_staff_batch(items, name=name, title=title, approver=approver,
+                                  approved_date=approved_date, siblings_html=siblings_html)
+    # One outbox row per proposal, each carrying the batch (#974): the tool folds a batch into one
+    # card per person, the way the email above is one email per person.
+    for it in items:
+        pid = it["p"]["proposal_id"]
+        staff_events.record(
+            pid, "proposal_approved", actor_kind="customer", actor_email=approver,
+            detail={"name": name, "options": it.get("option_summary"),
+                    "total": float(it.get("total") or 0), "batch_id": batch.get("batch_id"),
+                    "batch_count": len(items), "label": it.get("label")},
+            emailed=reached.get(pid, ()),
+            key=f"approved:{pid}:{it['p'].get('current_revision_no') or 0}")
     _notify_customers_batch(items, name=name, approver=approver, approved_date=approved_date)
     out = []
     for it in items:
@@ -2449,13 +2477,15 @@ def _fit_attachments(groups: list[list[tuple[str, bytes]]],
 
 
 def _notify_staff_batch(items: list[dict], *, name: str, title: str, approver: Optional[str],
-                        approved_date: date, siblings_html: str) -> None:
+                        approved_date: date, siblings_html: str) -> dict[str, list[str]]:
     """The staff side of a combined approval: ONE email per person, in place of the N
     "Proposal APPROVED" emails N single approvals send.
 
     WHO is resolved per proposal, with that proposal's own per-project adds and mutes, exactly as
     each single approval would resolve it; each person's one email lists only the proposals they
-    would have heard about. People who would hear about the same proposals share one send."""
+    would have heard about. People who would hear about the same proposals share one send.
+
+    Answers {proposal_id: [addresses delivered an email naming it]} for the outbox (#974)."""
     heard: dict[str, list] = {}
     for it in items:
         try:
@@ -2471,15 +2501,19 @@ def _notify_staff_batch(items: list[dict], *, name: str, title: str, approver: O
     for addr, its in heard.values():
         sig = tuple(it["p"]["proposal_id"] for it in its)
         groups.setdefault(sig, {"to": [], "items": its})["to"].append(addr)
+    reached: dict[str, list[str]] = {}
     for g in groups.values():
-        _send_staff_batch_email(g["items"], g["to"], total_count=len(items), name=name,
-                                title=title, approver=approver, approved_date=approved_date,
-                                siblings_html=siblings_html)
+        got = _send_staff_batch_email(g["items"], g["to"], total_count=len(items), name=name,
+                                      title=title, approver=approver,
+                                      approved_date=approved_date, siblings_html=siblings_html)
+        for it in g["items"]:
+            reached.setdefault(it["p"]["proposal_id"], []).extend(got or [])
+    return reached
 
 
 def _send_staff_batch_email(its: list[dict], to: list[str], *, total_count: int, name: str,
                             title: str, approver: Optional[str], approved_date: date,
-                            siblings_html: str) -> None:
+                            siblings_html: str) -> list[str]:
     first = its[0]["p"]
     project = first.get("project_name") or "proposal"
     fits = _fit_attachments([it.get("contract_atts") or [] for it in its])
@@ -2498,7 +2532,7 @@ def _send_staff_batch_email(its: list[dict], to: list[str], *, total_count: int,
     of_all = (f" They were signed in one approval of {total_count} proposals."
               if total_count != len(its) else "")
     try:
-        email_sender.notify_team(
+        return email_sender.notify_team(
             (f"{len(its)} proposals APPROVED — {project}" if len(its) != 1 else
              f"Proposal APPROVED — {scope_groups.display_project_name(first) or project}"),
             f"<p><strong>{html.escape(name)}</strong>{(', ' + html.escape(title)) if title else ''}"
@@ -2517,6 +2551,7 @@ def _send_staff_batch_email(its: list[dict], to: list[str], *, total_count: int,
             attachments=atts or None)
     except Exception as exc:  # noqa: BLE001
         log.warning("combined approval staff email failed: %s", exc)
+        return []
 
 
 def _notify_customers_batch(items: list[dict], *, name: str, approver: Optional[str],
@@ -2726,7 +2761,7 @@ async def api_project_status(token: str, request: Request) -> JSONResponse:
                         {"status": "delayed", "months": months, "until": until.isoformat()}, who)
         if scope_ctx:
             shown = scope_ctx["shown"]
-            _notify_staff_status(
+            emailed = _notify_staff_status(
                 p, f"Project delayed — {shown}",
                 f"<p><strong>{html.escape(str(name))}</strong> says "
                 f"<strong>{html.escape(shown)}</strong> is delayed by about "
@@ -2735,15 +2770,19 @@ async def api_project_status(token: str, request: Request) -> JSONResponse:
                 f"<strong>{html.escape(scope_ctx['label'])}</strong> scope until "
                 f"{html.escape(until.isoformat())}, and you'll get a reminder then.</p>"
                 + _scope_others_html(scope_ctx))
+            _record_customer_status(pid, "customer_delayed", who,
+                                    {"months": months, "until": until.isoformat()}, emailed)
             return _json({"ok": True, "project_status": {"paused_until": until.isoformat(),
                                                          "closed": False}})
-        _notify_staff_status(
+        emailed = _notify_staff_status(
             p, f"Project delayed — {project}",
             f"<p><strong>{html.escape(str(name))}</strong> says "
             f"<strong>{html.escape(project)}</strong> is delayed by about "
             f"{html.escape(window)}.</p>"
             f"<p>Automated follow-ups are paused until "
             f"{html.escape(until.isoformat())}, and you'll get a reminder then.</p>")
+        _record_customer_status(pid, "customer_delayed", who,
+                                {"months": months, "until": until.isoformat()}, emailed)
         return _json({"ok": True, "project_status": {"paused_until": until.isoformat(),
                                                      "closed": False}})
 
@@ -2766,7 +2805,7 @@ async def api_project_status(token: str, request: Request) -> JSONResponse:
                         {"status": "not_moving_forward", "reason": reason, "note": note}, who)
         if scope_ctx:
             shown = scope_ctx["shown"]
-            _notify_staff_status(
+            emailed = _notify_staff_status(
                 p, f"Closed–Lost — {shown}",
                 f"<p><strong>{html.escape(str(name))}</strong> is not moving forward with "
                 f"<strong>{html.escape(shown)}</strong>.</p>"
@@ -2776,14 +2815,18 @@ async def api_project_status(token: str, request: Request) -> JSONResponse:
                   f"<strong>{html.escape(scope_ctx['label'])}</strong> scope, and it is marked "
                   f"Closed–Lost.</p>"
                 + _scope_others_html(scope_ctx))
+            _record_customer_status(pid, "customer_not_moving", who,
+                                    {"reason": label or reason, "note": note}, emailed)
             return _json({"ok": True, "project_status": {"paused_until": None, "closed": True}})
-        _notify_staff_status(
+        emailed = _notify_staff_status(
             p, f"Closed–Lost — {project}",
             f"<p><strong>{html.escape(str(name))}</strong> is not moving forward with "
             f"<strong>{html.escape(project)}</strong>.</p>"
             + (f"<p>Reason: <strong>{html.escape(label)}</strong></p>" if label else "")
             + (f"<blockquote>{html.escape(note)}</blockquote>" if note else "")
             + "<p>Follow-ups have stopped and the opportunity is marked Closed–Lost.</p>")
+        _record_customer_status(pid, "customer_not_moving", who,
+                                {"reason": label or reason, "note": note}, emailed)
         return _json({"ok": True, "project_status": {"paused_until": None, "closed": True}})
 
     if status == "resume":
@@ -2791,10 +2834,11 @@ async def api_project_status(token: str, request: Request) -> JSONResponse:
         db.add_message(pid, "customer", who, "Ready to move forward again.",
                        msg_type="status_update", meta={"status": "resume"})
         db.add_followup(pid, "customer_status", {"status": "resume"}, who)
-        _notify_staff_status(
+        emailed = _notify_staff_status(
             p, f"Back on — {project}",
             f"<p><strong>{html.escape(str(name))}</strong> says "
             f"<strong>{html.escape(project)}</strong> is ready to move forward again.</p>")
+        _record_customer_status(pid, "customer_back_on", who, {}, emailed)
         return _json({"ok": True, "project_status": {"paused_until": None, "closed": False}})
 
     return _json({"ok": False, "error": "invalid_status"}, 400)
@@ -2846,24 +2890,35 @@ def _scope_others_html(ctx: dict) -> str:
     return out
 
 
-def _notify_staff_status(p: dict, subject: str, body_html: str) -> None:
+def _record_customer_status(pid: str, event_type: str, who: Optional[str], detail: dict,
+                            emailed: Any) -> None:
+    """The outbox row for the Customer's own status answer (#974), written after the staff email
+    so it can carry who that email reached."""
+    staff_events.record(pid, event_type, actor_kind="customer", actor_email=who, detail=detail,
+                        emailed=emailed or ())
+
+
+def _notify_staff_status(p: dict, subject: str, body_html: str) -> list[str]:
     """Tell the assigned estimator (and the roster) what the customer just said.
 
     Best-effort: the customer's answer is already recorded, and an email failure must
-    not make their click look broken."""
+    not make their click look broken. Answers who it reached, for the outbox."""
     pid = p["proposal_id"]
+    emailed: list = []
     try:
         # This used to resolve the roster here and PREPEND the estimator itself, which meant a
         # muted estimator was dragged back in — an explicit "don't email me about this job"
         # silently overruled. Both rules now live in one place (_resolve_notify), so chat
         # messages and status updates cannot disagree about who hears from a project.
-        email_sender.notify_team(subject, body_html, kind="status_change",
-                                 reply_link=_staff_link(pid), proposal_id=pid,
-                                 reply_to=email_sender.proposal_reply_to(p.get("token")),
-                                 token=p.get("token"), project=p.get("project_name"),
-                                 assigned_estimator=p.get("assigned_estimator"))
+        emailed = email_sender.notify_team(
+            subject, body_html, kind="status_change",
+            reply_link=_staff_link(pid), proposal_id=pid,
+            reply_to=email_sender.proposal_reply_to(p.get("token")),
+            token=p.get("token"), project=p.get("project_name"),
+            assigned_estimator=p.get("assigned_estimator"))
     except Exception as exc:  # noqa: BLE001
         log.warning("status notify failed for %s: %s", pid, exc)
+    return emailed or []
 
 
 @app.post("/api/portal/{token}/deposit")
@@ -2976,13 +3031,17 @@ async def api_deposit(token: str, request: Request) -> JSONResponse:
                 f"({html.escape(ref)}) — the memo line will show the project name.")
         closing = "Confirm it arrived, then mark the deposit Received in the proposal tool."
         subject = f"Deposit by check — {project_name} ({ref})"
-    email_sender.notify_team(
+    emailed = email_sender.notify_team(
         subject, f"<p>{lead}</p>" + detail + f"<p>{closing}</p>",
         kind="deposit_submitted",
         reply_link=_staff_link(p["proposal_id"]), proposal_id=p["proposal_id"],
         reply_to=email_sender.proposal_reply_to(p.get("token")),
         token=p.get("token"), project=p.get("project_name"),
     )
+    # The METHOD only: never a bank number, masked or not, in the outbox (#974).
+    staff_events.record(p["proposal_id"], "deposit_details", actor_kind="customer",
+                        actor_email=_session_email(request), detail={"method": method},
+                        emailed=emailed or ())
     _notify_customer(
         p, "We've received your deposit details",
         f"<p>Thanks — we've recorded your "
@@ -3081,7 +3140,7 @@ async def api_contacts(token: str, request: Request) -> JSONResponse:
             html.escape(c["role"].replace("_", " ").title()), html.escape(c["name"]),
             html.escape(c.get("email") or "—"), html.escape(c.get("phone") or "—"))
         for c in contacts)
-    email_sender.notify_team(
+    emailed = email_sender.notify_team(
         f"Project contacts submitted — {project}",
         f"<p>Contacts for <strong>{html.escape(project)}</strong>:</p><ul>{rows}</ul>",
         kind="contacts",
@@ -3089,6 +3148,9 @@ async def api_contacts(token: str, request: Request) -> JSONResponse:
         reply_to=email_sender.proposal_reply_to(p.get("token")),
         token=p.get("token"), project=p.get("project_name"),
     )
+    # Every submit, a change of contacts included (#974). The count, never the names.
+    staff_events.record(p["proposal_id"], "contacts_received", actor_kind="customer",
+                        actor_email=who, detail={"count": len(contacts)}, emailed=emailed or ())
     _notify_customer(
         p, "Thanks — we have your project contacts",
         f"<p>We've saved the contacts for <strong>{html.escape(project)}</strong>:</p>"
@@ -3578,7 +3640,7 @@ def _inbound_body(email_id: str, data: dict) -> tuple[str, dict] | None:
 def _inbound_forward(to: list[str], subject_line: str, heading: str, banner: str,
                      from_email: str, project: str, subject: str, body_txt: str,
                      link: str | None = None, reply_to: str | None = None,
-                     verb: str = "emailed", token: str | None = None) -> None:
+                     verb: str = "emailed", token: str | None = None) -> list[str]:
     """Forward an inbound email to staff. Best-effort — a mail failure must never
     turn into a webhook error, because by here the CRM insert may already be done
     and a Svix retry would only duplicate work.
@@ -3591,7 +3653,7 @@ def _inbound_forward(to: list[str], subject_line: str, heading: str, banner: str
     the sender rather than at us."""
     if not to:
         log.info("inbound: no notify recipients after roster/overrides — forward skipped")
-        return
+        return []
     where = f" on <strong>{html.escape(project)}</strong>" if project else ""
     esc_body = html.escape(body_txt).replace("\n", "<br>")
     body = (
@@ -3602,10 +3664,14 @@ def _inbound_forward(to: list[str], subject_line: str, heading: str, banner: str
     if link:
         body += f'<p><a href="{link}">Open in the proposal tool</a></p>'
     try:
-        email_sender._send(to, subject_line, email_sender._wrap(heading, body), reply_to=reply_to,
-                           headers=email_sender.project_thread_headers(token))
+        # Answers who it reached (one send to the list: all or nothing), for the outbox (#974).
+        sent = email_sender._send(to, subject_line, email_sender._wrap(heading, body),
+                                  reply_to=reply_to,
+                                  headers=email_sender.project_thread_headers(token))
+        return list(to) if sent else []
     except Exception as exc:  # noqa: BLE001
         log.error("inbound: forward failed: %s", exc)
+        return []
 
 
 @app.post("/api/inbound/resend")
@@ -3857,7 +3923,7 @@ async def api_inbound_resend(request: Request):
 
     # ONE send, governed by the notification roster + this project's overrides — the
     # same switch as every other portal notification (no separate hardcoded list).
-    _inbound_forward(
+    emailed = _inbound_forward(
         email_sender._resolve_notify("general", proposal_id=pid),
         f"Customer email reply — {project}", "Customer replied by email",
         "" if verified else "<p><strong>⚠ UNVERIFIED SENDER — not added to the "
@@ -3870,6 +3936,15 @@ async def api_inbound_resend(request: Request):
         reply_to=(email_sender.proposal_reply_to(p["token"]) if verified else (from_email or None)),
         token=(p["token"] if verified else None),
         verb="replied by email")
+    # A VERIFIED customer's words reach the bell (#974); an unverified sender never posted in the
+    # thread, so it is not the Customer talking, and stays an email to the roster. An
+    # out-of-office returned above and never gets here. Keyed on the email, so a webhook
+    # redelivery is a no-op.
+    if verified:
+        staff_events.record(pid, "customer_message", actor_kind="customer",
+                            actor_email=from_email,
+                            detail={"source": "email", "author": from_email},
+                            emailed=emailed or (), key=f"email:{email_id}")
     return _json({"ok": True, "verified": verified})
 
 
@@ -3997,6 +4072,18 @@ def _decode_publish_attachments(items) -> list[tuple[str, str, bytes]]:
                              "send the large ones in the chat instead")
         out.append((uploads.clean_name(a.get("name")), mime, blob))
     return out
+
+
+def _record_sent(proposal_id: str, rev_no: Optional[int], by: Optional[str], reached: int,
+                 staff_emailed: Any = ()) -> None:
+    """The outbox row for a send that reached somebody (#974): "Proposal sent" for the first
+    revision, "Revision sent" for any later one. Staff caused it (the tool names who in `by`)."""
+    rev = int(rev_no) if rev_no else 1
+    staff_events.record(
+        proposal_id, "revision_sent" if rev > 1 else "proposal_sent",
+        actor_kind="staff", actor_email=by if by and "@" in str(by) else None,
+        detail={"revision_no": rev, "reached": int(reached), "by": by},
+        emailed=staff_emailed or (), key=f"sent:{proposal_id}:{rev}")
 
 
 @app.post("/api/admin/publish")
@@ -4361,6 +4448,7 @@ async def admin_publish(request: Request) -> JSONResponse:
     # support no decision anybody makes from the email. The alternative — keeping the list and only
     # shortening it ("to 2 recipients") — was rejected as still answering a question nobody asked.
     # A scope of a group is confirmed once, by the combined send, for every scope together.
+    staff_emailed: list = []
     if not scope_group:
         try:
             failed = [e for e in send_list if e not in emailed]
@@ -4387,14 +4475,19 @@ async def admin_publish(request: Request) -> JSONResponse:
                              + ", ".join(html.escape(e) for e in failed) + ".</strong> "
                              + ("They have" if len(failed) > 1 else "That customer has")
                              + " not received the proposal — open the project and send it again.</p>")
-            email_sender.notify_team(
+            staff_emailed = email_sender.notify_team(
                 heading, "".join(parts), kind="sent",
                 reply_link=_staff_link(draft_id), proposal_id=draft_id,
                 reply_to=rt, token=token, project=project,
                 assigned_estimator=assigned or (existing or {}).get("assigned_estimator"),
-            )
+            ) or []
         except Exception as exc:  # noqa: BLE001 — the proposal is sent; the confirmation is secondary
             log.warning("send-confirmation email failed for %s: %s", draft_id, exc)
+    # "Sent" reaches the bell only when a customer email really went out (#974): a send that reached
+    # nobody is not sent, and a scope of a group is sent by its group's combined email. Keyed on
+    # the revision, so re-sending the same revision to one more address is not a second "sent".
+    if not scope_group and emailed:
+        _record_sent(draft_id, rev_no, by, len(emailed), staff_emailed)
 
     return _json({"ok": True, "token": token, "url": link, "customer_email": primary,
                   "recipients": send_list, "emailed": emailed,
@@ -4628,10 +4721,14 @@ async def admin_scope_group_send(group_id: str, request: Request) -> JSONRespons
     names = ", ".join(html.escape(_label(r)) + ("" if kinds.get(r["proposal_id"]) == "first"
                                                  else " (%s)" % kinds.get(r["proposal_id"]))
                       for r in pending)
-    _confirm_scope_group_send(lead, project, by, per, emailed,
-                              f"the {len(pending)} scope{'s' if len(pending) != 1 else ''} of "
-                              f"<strong>{html.escape(project)}</strong> in one email: {names}",
-                              group_id)
+    staff_emailed = _confirm_scope_group_send(
+        lead, project, by, per, emailed,
+        f"the {len(pending)} scope{'s' if len(pending) != 1 else ''} of "
+        f"<strong>{html.escape(project)}</strong> in one email: {names}", group_id)
+    for r in reached:
+        _record_scope_sent(r, kinds.get(r["proposal_id"]),
+                           by, len(delivery[r["proposal_id"]]["delivered"]), staff_emailed,
+                           group_id)
 
     out = {"ok": bool(emailed), "group_id": group_id, "send_no": send_no if emailed else None,
            "first": bool(claim.get("first")),
@@ -4820,9 +4917,17 @@ def _retry_scope_group_send(group_id, live, by_pid, project, lead, by, note, gro
     except Exception as exc:  # noqa: BLE001
         log.error("scope group %s: could not record the retry: %s", group_id, exc)
     labels = ", ".join(html.escape(_label(by_pid[p])) for p in targets if p in by_pid)
-    _confirm_scope_group_send(lead, project, by, per, emailed,
-                              f"<strong>{html.escape(project)}</strong> again to the contacts "
-                              f"it had not reached: {labels}", group_id)
+    staff_emailed = _confirm_scope_group_send(
+        lead, project, by, per, emailed,
+        f"<strong>{html.escape(project)}</strong> again to the contacts "
+        f"it had not reached: {labels}", group_id)
+    # A scope the first email reached nobody on is "sent" now; one it already reached keeps its
+    # first row (the key is per revision, so writing it again is a no-op).
+    for pid, t in targets.items():
+        ok_here = [e for e in emailed if any(x["proposal_id"] == pid for x in per.get(e, []))]
+        if ok_here and pid in by_pid:
+            _record_scope_sent(by_pid[pid], t.get("kind"), by, len(ok_here), staff_emailed,
+                               group_id)
     out = {"ok": bool(emailed), "group_id": group_id, "retry": True,
            "scopes": [{"proposal_id": p, "label": _label(by_pid[p])} for p in targets
                       if p in by_pid],
@@ -4836,9 +4941,9 @@ def _retry_scope_group_send(group_id, live, by_pid, project, lead, by, note, gro
 
 
 def _confirm_scope_group_send(lead: dict, project: str, by: Optional[str], per: dict,
-                              emailed: list, what_html: str, group_id: str) -> None:
+                              emailed: list, what_html: str, group_id: str) -> list[str]:
     """ONE staff confirmation for a combined send. Same rules as a publish's: names nobody when it
-    worked, names every address that bounced when it did not."""
+    worked, names every address that bounced when it did not. Answers who it reached."""
     try:
         failed = [e for e in per if e not in emailed]
         if not emailed:
@@ -4855,14 +4960,29 @@ def _confirm_scope_group_send(lead: dict, project: str, by: Optional[str], per: 
                          + ", ".join(html.escape(e) for e in failed) + ".</strong> "
                          + ("They have" if len(failed) > 1 else "That customer has")
                          + " not received these proposals — send them again.</p>")
-        email_sender.notify_team(
+        return email_sender.notify_team(
             heading, "".join(parts), kind="sent",
             reply_link=_staff_link(lead["proposal_id"]), proposal_id=lead["proposal_id"],
             reply_to=email_sender.proposal_reply_to(lead["token"]), token=lead["token"],
             project=project, assigned_estimator=lead.get("assigned_estimator"),
-        )
+        ) or []
     except Exception as exc:  # noqa: BLE001 — the emails are out; the confirmation is secondary
         log.warning("scope group %s: send confirmation failed: %s", group_id, exc)
+        return []
+
+
+def _record_scope_sent(r: dict, kind: Optional[str], by: Optional[str], reached: int,
+                       staff_emailed: Any, group_id: str) -> None:
+    """The outbox row for ONE scope a combined send reached (#974): its own "sent", written at the
+    combined email, never at the scope's publish. A revised scope is a "Revision sent"."""
+    pid = r["proposal_id"]
+    rev = int(r.get("current_revision_no") or 1)
+    staff_events.record(
+        pid, "revision_sent" if (kind == "revised" or rev > 1) else "proposal_sent",
+        actor_kind="staff", actor_email=by if by and "@" in str(by) else None,
+        detail={"revision_no": rev, "reached": int(reached), "by": by, "scope_group": group_id,
+                "scope_label": r.get("scope_label")},
+        emailed=staff_emailed or (), key=f"sent:{pid}:{rev}")
 
 
 def _pipeline_groups(rows: list, now: datetime) -> dict:
@@ -4988,6 +5108,95 @@ def _apply_group_schedules(rows: list, out: list, followup_cfg: dict) -> None:
                                      if g["view"] else None)
         o["followup_plan"] = _followup_plan(dict(g["home"] or r, **(g.get("schedule") or {})))
         o["followup_home_id"] = (g["home"] or {}).get("proposal_id")
+
+
+# ── the staff-event outbox and the slim status read (#974, the tool's notification bell) ───────
+_OUTBOX_PAGE_MAX = 500
+
+
+@app.get("/api/admin/staff-events")
+def admin_staff_events(request: Request, after: int = 0, limit: int = _OUTBOX_PAGE_MAX) -> JSONResponse:
+    """The outbox rows after id `after`, oldest first, at most `limit` (staff_events.py says what
+    is written and why). `max_id` is the newest row's id: the tool's cursor starts there at launch,
+    so it never announces what happened before it was listening. A plain read: asking twice
+    answers the same rows, which is what lets the tool re-read with an overlap."""
+    if not _admin_ok(request):
+        return _json({"ok": False, "error": "unauthorized"}, 401)
+    try:
+        after = max(0, int(after))
+        limit = min(max(1, int(limit)), _OUTBOX_PAGE_MAX)
+    except (TypeError, ValueError):
+        return _json({"ok": False, "error": "invalid_cursor"}, 400)
+    try:
+        rows = staff_events.list_after(after, limit)
+        newest = staff_events.max_id()
+    except Exception as exc:  # noqa: BLE001 — loud to the tool: its source-health line says so
+        log.warning("[staff-events] outbox unreadable: %s", type(exc).__name__)
+        return _json({"ok": False, "error": "outbox_unavailable"}, 503)
+    return _json({"ok": True, "max_id": newest, "events": [{
+        "id": int(r["id"]), "event_type": r["event_type"], "proposal_id": r["proposal_id"],
+        "occurred_at": _iso(r.get("occurred_at")), "actor_kind": r.get("actor_kind"),
+        "actor_email": r.get("actor_email"), "detail": r.get("detail") or {},
+        "emailed": r.get("emailed") or [], "project_name": r.get("project_name"),
+        "scope_label": r.get("scope_label"),
+    } for r in rows]})
+
+
+@app.post("/api/admin/staff-events/prune")
+async def admin_staff_events_prune(request: Request) -> JSONResponse:
+    """Delete the outbox rows the tool has read (`through`, its cursor) that are 30 days old. A row
+    past the tool's cursor is never deleted, however old."""
+    if not _admin_ok(request):
+        return _json({"ok": False, "error": "unauthorized"}, 401)
+    try:
+        through = int((await _body(request)).get("through"))
+    except (TypeError, ValueError):
+        return _json({"ok": False, "error": "invalid_cursor"}, 400)
+    if through <= 0:
+        return _json({"ok": True, "deleted": 0})
+    try:
+        deleted = staff_events.prune(through, 30)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("[staff-events] prune failed: %s", type(exc).__name__)
+        return _json({"ok": False, "error": "outbox_unavailable"}, 503)
+    return _json({"ok": True, "deleted": deleted})
+
+
+@app.get("/api/admin/proposal-status")
+def admin_proposal_status(request: Request) -> JSONResponse:
+    """The slim read the bell's own checks use instead of the whole board (#974): per live
+    proposal, whether it is SENT (a scope of a group is sent only at its combined email), its
+    status, when it was approved, its deposit status, its estimator, its follow-up pause, and when
+    the oldest of the Customer's unanswered messages was written (an out-of-office is never a
+    question, the server's signed-contract row is never an answer)."""
+    if not _admin_ok(request):
+        return _json({"ok": False, "error": "unauthorized"}, 401)
+    rows = db.list_proposal_status()
+    try:
+        waiting = db.unanswered_by_proposal()
+    except Exception as exc:  # noqa: BLE001 — the rest of the read still stands
+        log.warning("[proposal-status] unanswered read failed: %s", type(exc).__name__)
+        waiting = {}
+    out = []
+    for r in rows:
+        pid = r["proposal_id"]
+        grouped = bool(r.get("scope_group"))
+        out.append({
+            "proposal_id": pid,
+            "project_name": r.get("project_name"),
+            "sent": not (grouped and not r.get("last_sent_at")),
+            "proposal_status": r.get("proposal_status"),
+            "approved_at": _iso(r.get("approved_at")),
+            "deposit_status": r.get("deposit_status"),
+            "assigned_estimator": r.get("assigned_estimator"),
+            "estimator_email": r.get("estimator_email"),
+            "scope_group": r.get("scope_group") or None,
+            "scope_label": (r.get("scope_label") or None) if grouped else None,
+            "followup_state": {"paused_until": _iso(r.get("followup_paused_until"))},
+            "oldest_unanswered_at": _iso((waiting.get(pid) or {}).get("oldest")),
+            "unanswered": int((waiting.get(pid) or {}).get("n") or 0),
+        })
+    return _json({"ok": True, "proposals": out})
 
 
 @app.get("/api/admin/pipeline")
@@ -6726,6 +6935,7 @@ async def admin_set_status(proposal_id: str, request: Request) -> JSONResponse:
                       + (" Reason: %s." % label if label else "")
                       + ' "%s"' % note,
                       "status_closed_lost")
+            _record_staff_lost(proposal_id, by, label, note)
         else:
             _crm_card(proposal_id,
                       ("%s added a note on the close: " % who if who else "Note on the close: ")
@@ -6745,12 +6955,30 @@ async def admin_set_status(proposal_id: str, request: Request) -> JSONResponse:
             _crm_card(proposal_id,
                       "%s moved this back to Active." % who if who else "Moved back to Active.",
                       "status_active")
+        if was_closed:
+            # Worded as staff, never as the Customer (#974): reopening a Lost proposal that was
+            # once approved puts its status back to "approved", and the old bell read that as a
+            # fresh approval.
+            staff_events.record(proposal_id, "proposal_reopened", actor_kind="staff",
+                                actor_email=_staff_actor_email(by), detail={"by": by})
     else:
         return _json({"ok": False, "error": "invalid_status"}, 400)
 
     fresh = db.get_proposal(proposal_id) or p
     return _json({"ok": True, "proposal_status": fresh.get("proposal_status"),
                   "followup_state": _followup_state(fresh)})
+
+
+def _staff_actor_email(by: Optional[str]) -> Optional[str]:
+    """`by` as the outbox's actor address when it is one (the tool sends the signed-in email)."""
+    return by if by and "@" in str(by) else None
+
+
+def _record_staff_lost(proposal_id: str, by: Optional[str], label: str, note: Optional[str]) -> None:
+    """The outbox row for a staff close (#974): "Closed Lost by staff", with the reason."""
+    staff_events.record(proposal_id, "proposal_lost", actor_kind="staff",
+                        actor_email=_staff_actor_email(by),
+                        detail={"by": by, "reason": label or None, "note": note})
 
 
 def _staff_close_lost(proposal_id: str, p: dict, reason: str, note: str,
@@ -6796,6 +7024,7 @@ def _staff_close_lost(proposal_id: str, p: dict, reason: str, note: str,
                   + (" Reason: %s." % label if label else "")
                   + ' "%s"' % note,
                   "status_closed_lost")
+        _record_staff_lost(proposal_id, by, label, note)
     else:
         _crm_card(proposal_id,
                   ("%s added a note on the close: " % who if who else "Note on the close: ")
@@ -6854,6 +7083,11 @@ async def admin_delete_proposal(proposal_id: str, request: Request) -> JSONRespo
               else ("Project deleted. It is off the board and the follow-ups have stopped; "
                     "the customer's link now says it is no longer available."),
               "status_deleted")
+    # The bell's "Proposal deleted in the portal" (#974). A restore writes nothing: nothing
+    # happened to the Customer, and the old bell's "Proposal sent" on a restore was the bug.
+    staff_events.record(proposal_id, "proposal_deleted", actor_kind="staff",
+                        actor_email=_staff_actor_email(by),
+                        detail={"by": by, "project_name": p.get("project_name")})
     return _json({"ok": True, "deleted": True})
 
 
@@ -7076,11 +7310,13 @@ def admin_signed_contract_pdf(proposal_id: str, request: Request):
 
 
 @app.post("/api/admin/proposal/{proposal_id}/deposit-received")
-def admin_deposit_received(proposal_id: str, request: Request) -> JSONResponse:
+async def admin_deposit_received(proposal_id: str, request: Request) -> JSONResponse:
     if not _admin_ok(request):
         return _json({"ok": False, "error": "unauthorized"}, 401)
     if not db.get_proposal(proposal_id):
         return _json({"ok": False, "error": "not_found"}, 404)
+    # Who marked it, for the bell (#974). An older tool sends no body; the row then has no actor.
+    by = _cap((await _body(request)).get("by"), 120) or None
     db.set_deposit_status(proposal_id, "received")
     # Prompt the customer, in-thread, for the project contacts we now need.
     #
@@ -7098,7 +7334,7 @@ def admin_deposit_received(proposal_id: str, request: Request) -> JSONResponse:
         log.warning("could not post the contacts prompt for %s: %s", proposal_id, exc)
     p = db.get_proposal(proposal_id) or {}
     project = p.get("project_name") or "your project"
-    email_sender.notify_team(
+    emailed = email_sender.notify_team(
         f"Deposit RECEIVED — {project}",
         f"<p>The deposit for <strong>{html.escape(project)}</strong> is marked received. "
         f"The customer has been asked for their project contacts.</p>",
@@ -7107,6 +7343,9 @@ def admin_deposit_received(proposal_id: str, request: Request) -> JSONResponse:
         reply_to=email_sender.proposal_reply_to(p.get("token")),
         token=p.get("token"), project=p.get("project_name"),
     )
+    staff_events.record(proposal_id, "deposit_received", actor_kind="staff",
+                        actor_email=_staff_actor_email(by), detail={"by": by},
+                        emailed=emailed or ())
     _notify_customer(
         p, "Deposit received — thank you",
         f"<p>We've received your deposit for <strong>{html.escape(project)}</strong>.</p>"
@@ -7198,11 +7437,14 @@ async def admin_deposit_request(proposal_id: str, request: Request) -> JSONRespo
                  if isinstance(overrides, dict) else None)
 
     project = p.get("project_name") or "your proposal"
+    by = _cap(body.get("by"), 120) or None
     try:
         # Staff resend = a genuinely new invoice that supersedes the last (Hanz's
         # call). The auto path on approval keeps reusing its number.
         result = automations.issue_deposit_invoice(p, project, amount, overrides=overrides,
-                                                   new_number=bool(p.get("deposit_invoice_no")))
+                                                   new_number=bool(p.get("deposit_invoice_no")),
+                                                   actor_kind="staff",
+                                                   actor_email=_staff_actor_email(by))
     except Exception as exc:  # noqa: BLE001
         log.error("manual deposit invoice failed for %s: %s", proposal_id, exc)
         return _json({"ok": False, "error": "invoice_failed"}, 500)
