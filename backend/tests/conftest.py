@@ -123,6 +123,8 @@ def _approve_single_without_a_lock(request, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _no_notify_roster(request, monkeypatch):
+    # #976: the full estimator on the step emails is on unless a test switches it off.
+    monkeypatch.delenv("FULL_ESTIMATOR_EMAILS", raising=False)
     if "realdb" in request.keywords:
         return
     import db

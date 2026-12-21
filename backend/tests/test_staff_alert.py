@@ -80,6 +80,32 @@ def test_text_is_escaped_and_a_link_to_another_site_is_dropped(alert):
     assert "evil.example" not in alert.sent[0]["html"]
 
 
+def test_an_address_that_is_not_one_is_named_and_the_rest_still_go(alert):
+    """One bad address on a role list must never cost everybody else their email."""
+    r = alert.post(dict(BODY, to=[KYLE, "not-an-address"]))
+    assert r.status_code == 200, r.text
+    assert r.json()["emailed"] == [KYLE] and r.json()["invalid"] == ["not-an-address"]
+    assert [m["to"] for m in alert.sent] == [[KYLE]]
+
+
+def test_nothing_but_bad_addresses_sends_nothing_and_names_them(alert):
+    r = alert.post(dict(BODY, to=["not-an-address"]))
+    assert r.status_code == 200, r.text
+    assert r.json()["emailed"] == [] and r.json()["invalid"] == ["not-an-address"]
+    assert alert.sent == []
+
+
+def test_a_person_with_no_sign_in_is_not_told_about_a_bell(alert):
+    outside = "owner@partner.example"
+    r = alert.post(dict(BODY, to=[KYLE, outside], no_sign_in=[outside]))
+    assert sorted(r.json()["emailed"]) == sorted([KYLE, outside])
+    by = {m["to"][0]: m["html"] for m in alert.sent}
+    assert "your bell" in by[KYLE] and "proposal tool" in by[KYLE]
+    assert "bell" not in by[outside], "they have no bell to open"
+    assert "tool.example" not in by[outside], "and no sign-in to follow a link with"
+    assert "When can you start?" in by[outside]
+
+
 def test_a_test_project_says_so_in_the_subject(alert):
     alert.post(dict(BODY, is_test=True))
     assert alert.sent[0]["subject"] == "Urgent (Test): Dana Reed · Jayhawk"
@@ -89,7 +115,6 @@ def test_a_test_project_says_so_in_the_subject(alert):
     dict(BODY, step="teleported"),        # a step that is not a notify step
     dict(BODY, step=""),
     dict(BODY, to=[]),
-    dict(BODY, to=["not-an-address"]),
     dict(BODY, to=[KYLE] * 30),           # more people than one alert may name
     dict(BODY, title=""),
 ])
@@ -139,6 +164,26 @@ def spy(monkeypatch):
 def test_the_full_estimator_is_assigned_then_creator(spy, p, want):
     import main
     assert main._estimator_of(dict(p, proposal_id="p1")) == want
+
+
+def test_switched_off_no_estimator_is_added_to_the_step_emails(spy, monkeypatch):
+    """FULL_ESTIMATOR_EMAILS=off (staging's default): the approval, deposit and contacts emails
+    reach the roster only, as before #976, so a Test project's estimator is not emailed there."""
+    import main
+    monkeypatch.setenv("FULL_ESTIMATOR_EMAILS", "off")
+    assert main._estimator_of({"proposal_id": "p1", "assigned_estimator": KYLE}) is None
+    assert main._estimator_of({"proposal_id": "p1", "published_by": "pub@wetreadwell.com"}) is None
+
+
+@pytest.mark.parametrize("switch,want", [("on", "creator@wetreadwell.com"), ("off", None)])
+def test_a_question_keeps_its_assigned_estimator_whatever_the_switch(spy, monkeypatch, switch,
+                                                                     want):
+    """The chat question reached the assigned estimator before #976; switched off it still does,
+    and only the creator and publisher fallback goes."""
+    import main
+    monkeypatch.setenv("FULL_ESTIMATOR_EMAILS", switch)
+    assert main._question_estimator({"proposal_id": "p1", "assigned_estimator": KYLE}) == KYLE
+    assert main._question_estimator({"proposal_id": "p1"}) == want
 
 
 def test_with_no_creator_the_publisher_is_the_estimator(monkeypatch):
@@ -204,3 +249,4 @@ def test_staging_keeps_the_staff_alert_email_off_unless_switched_on():
     compose = (pathlib.Path(__file__).resolve().parents[2]
                / "docker-compose.staging.yml").read_text()
     assert 'STAFF_ALERT_EMAILS: "${STAFF_ALERT_EMAILS:-off}"' in compose
+    assert 'FULL_ESTIMATOR_EMAILS: "${FULL_ESTIMATOR_EMAILS:-off}"' in compose

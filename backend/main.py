@@ -504,11 +504,29 @@ def _notify_customer(p: dict, heading: str, body_html: str, *,
         log.warning("customer update email failed for %s: %s", p.get("proposal_id"), exc)
 
 
+def _full_estimator_on() -> bool:
+    """FULL_ESTIMATOR_EMAILS: on unless switched off. Staging's compose keeps it off, so approving
+    a Test project there never emails its estimator, a real person (story 87 of #967); switch it
+    on there only on a Test project whose estimator is a fixture user."""
+    import os
+    return (os.environ.get("FULL_ESTIMATOR_EMAILS") or "on").strip().lower() not in (
+        "off", "0", "false", "no")
+
+
 def _estimator_of(p: dict) -> Optional[str]:
     """The Project's FULL estimator (#976, spec #967): the assigned estimator, else whoever created
     the Project (the draft's owner_email), else whoever published it. The same order as the board's
     and the status read's coalesce, so the portal emails the same person the tool's bell routes to.
-    The creator read is guarded: a failed read falls to the publisher, never to nobody."""
+    The creator read is guarded: a failed read falls to the publisher, never to nobody.
+
+    None when FULL_ESTIMATOR_EMAILS is off: the approved, approve-several, deposit and contacts
+    emails then reach the roster only, as they did before #976.
+
+    NOT CHECKED AGAINST ACTIVE ACCOUNTS: this portal may not read public.profiles
+    (security_prod.sql). The fallback only fires when nobody is assigned, which since publishing
+    has required an estimator means an old Project."""
+    if not _full_estimator_on():
+        return None
     est = str(p.get("assigned_estimator") or "").strip()
     if est:
         return est
@@ -518,6 +536,14 @@ def _estimator_of(p: dict) -> Optional[str]:
     except Exception as exc:  # noqa: BLE001 — the publisher is still somebody
         log.warning("creator of %s unreadable: %s", p.get("proposal_id"), type(exc).__name__)
     return (str(owner or "").strip() or str(p.get("published_by") or "").strip()) or None
+
+
+def _question_estimator(p: dict) -> Optional[str]:
+    """Who a Customer's question reaches as the estimator: the full estimator, or, with
+    FULL_ESTIMATOR_EMAILS off, the assigned estimator alone, as before #976."""
+    if _full_estimator_on():
+        return _estimator_of(p)
+    return str(p.get("assigned_estimator") or "").strip() or None
 
 
 def _staff_link(proposal_id: str) -> str:
@@ -1264,7 +1290,7 @@ async def api_post_question(token: str, request: Request) -> JSONResponse:
         # nor anybody who could answer it. A per-project mute still wins.
         # #976: the FULL estimator (assigned, else creator, else publisher), and the email waits
         # out quiet hours (a held copy counts as emailed on the outbox row below).
-        assigned_estimator=_estimator_of(p), hold_quiet=True,
+        assigned_estimator=_question_estimator(p), hold_quiet=True,
     )
     # The bell's line (#974): who wrote it, and who this email already reached.
     staff_events.record(p["proposal_id"], "customer_message", actor_kind="customer",
@@ -3970,7 +3996,7 @@ async def api_inbound_resend(request: Request):
                                   verb="replied by email"),
             kind="question", reply_link=_staff_link(pid), proposal_id=pid,
             reply_to=email_sender.proposal_reply_to(p["token"]), token=p["token"],
-            project=project, assigned_estimator=_estimator_of(p), hold_quiet=True) or []
+            project=project, assigned_estimator=_question_estimator(p), hold_quiet=True) or []
     else:
         # ONE send to the roster, as before: an unverified sender is not the Customer, and is
         # not held. Reply to the sender — we don't know who they are, so nothing of theirs
@@ -4056,52 +4082,74 @@ async def admin_staff_alert(request: Request) -> JSONResponse:
     sign-in. The tool decides who and when (it already left out whoever this portal emailed about
     the same moment, and it waits out quiet hours itself); this route only sends.
 
-    Body: {step, to: [email, ...], title, body, link, proposal_id, is_test}. `step` must be a
-    notify step or email_sender.ALERT_STEP, so every staff email this portal sends names its step.
-    Text arrives plain and is escaped here. Answers {emailed, failed}, or {switched_off: true}
-    with nothing sent when STAFF_ALERT_EMAILS is off."""
+    Body: {step, to: [email, ...], no_sign_in: [email, ...], title, body, link, proposal_id,
+    is_test}. `step` must be a notify step or email_sender.ALERT_STEP, so every staff email this
+    portal sends names its step. `no_sign_in` names the people among `to` with no Treadwell account:
+    their email says nothing of a bell and carries no link to the tool. Text arrives plain and is
+    escaped here. Answers {emailed, failed, invalid}: an entry of `to` that is not an email address
+    is named in `invalid` and never sent, and the rest still go, so one bad address on a role list
+    costs nobody else their email. {switched_off: true} with nothing sent when STAFF_ALERT_EMAILS
+    is off."""
     if not _admin_ok(request):
         return _json({"ok": False, "error": "unauthorized"}, 401)
     body = await _body(request)
     step = str(body.get("step") or "").strip()
     people = body.get("to") if isinstance(body.get("to"), list) else []
     to: list[str] = []
+    invalid: list[str] = []
     for e in people:
         addr = str(e or "").strip().lower()
         if not addr or len(addr) > 254 or not _EMAIL_RE.match(addr):
-            return _json({"ok": False, "error": "bad_address"}, 400)
+            if addr and addr not in invalid:
+                invalid.append(addr[:254])
+            continue
         if addr not in to:
             to.append(addr)
+    outside_raw = body.get("no_sign_in") if isinstance(body.get("no_sign_in"), list) else []
+    outside = {str(e or "").strip().lower() for e in outside_raw}
     # The title is also the email's heading, which the team-email wrapper does not escape, and
     # its Subject line, where an escape would show: angle brackets are taken out instead.
     title = re.sub(r"[<>]", "", _cap(body.get("title"), 200)).strip()
     if step not in email_sender.STAFF_ALERT_STEPS:
         return _json({"ok": False, "error": "unknown_step"}, 400)
-    if not to or len(people) > _ALERT_MAX_PEOPLE:
+    if not people or len(people) > _ALERT_MAX_PEOPLE:
         return _json({"ok": False, "error": "bad_recipients"}, 400)
     if not title:
         return _json({"ok": False, "error": "no_title"}, 400)
     if not _staff_alerts_on():
         log.info("staff alert (%s) not sent: STAFF_ALERT_EMAILS is off", step)
-        return _json({"ok": True, "switched_off": True, "emailed": [], "failed": []})
+        return _json({"ok": True, "switched_off": True, "emailed": [], "failed": [],
+                      "invalid": []})
     text = _cap(body.get("body"), _ALERT_TEXT_MAX)
     link = _alert_link(body.get("link"))
     test = bool(body.get("is_test"))
     pid = _cap(body.get("proposal_id"), 120) or None
-    html_body = (f"<p><strong>{html.escape(title)}</strong></p>"
-                 + (f"<p>{html.escape(text)}</p>" if text else "")
-                 + (f'<p><a href="{html.escape(link)}">Open it in the proposal tool</a></p>'
-                    if link else "")
-                 + "<p style=\"color:#64748b;font-size:13px\">This is still unread on your bell in "
-                   "the proposal tool. Opening it there clears it.</p>")
-    emailed = await run_in_threadpool(
-        lambda: email_sender.notify_team(
-            ("Urgent (Test): " if test else "Urgent: ") + title, html_body, kind=step,
-            recipients=to, proposal_id=pid) or [])
+    head = (f"<p><strong>{html.escape(title)}</strong></p>"
+            + (f"<p>{html.escape(text)}</p>" if text else ""))
+    note = "<p style=\"color:#64748b;font-size:13px\">{}</p>"
+    staff_html = (head
+                  + (f'<p><a href="{html.escape(link)}">Open it in the proposal tool</a></p>'
+                     if link else "")
+                  + note.format("This is still unread on your bell in the proposal tool. "
+                                "Opening it there clears it."))
+    outside_html = head + note.format("You get this email because you are on Treadwell's list "
+                                      "for this kind of update.")
+    subject = ("Urgent (Test): " if test else "Urgent: ") + title
+    groups = [(g, h) for g, h in (([a for a in to if a not in outside], staff_html),
+                                  ([a for a in to if a in outside], outside_html)) if g]
+
+    def send_all() -> list[str]:
+        out: list[str] = []
+        for group, html_body in groups:
+            out += email_sender.notify_team(subject, html_body, kind=step, recipients=group,
+                                            proposal_id=pid) or []
+        return out
+    emailed = await run_in_threadpool(send_all) if groups else []
     failed = [a for a in to if a not in emailed]
-    if failed:
-        log.warning("staff alert (%s) reached %d of %d", step, len(emailed), len(to))
-    return _json({"ok": True, "emailed": list(emailed), "failed": failed})
+    if failed or invalid:
+        log.warning("staff alert (%s) reached %d of %d (%d not an address)", step, len(emailed),
+                    len(to), len(invalid))
+    return _json({"ok": True, "emailed": list(emailed), "failed": failed, "invalid": invalid})
 
 
 # Resend accepts 40 MB per message, but a proposal email that big is a bounce waiting to happen

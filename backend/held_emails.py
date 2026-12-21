@@ -18,9 +18,13 @@ is the tool's own Urgent email, never this one. A held email counts as emailed f
 "already emailed" list, so the tool never emails the same person again about the same moment.
 
 THE DRAIN runs on its own thread, every minute, started from the app's startup hook (never under
-pytest; tests call drain() with a clock). Each row is claimed before it is sent (attempts + 1, only
-while unsent), so two processes never send one row twice; a send that fails is tried again on the
-next pass, up to MAX_ATTEMPTS, and then left unsent with its error for a person to look at.
+pytest; tests call drain() with a clock). Each row is claimed before it is sent: attempts + 1, only
+while unsent and only if attempts is still the number this pass read, so two passes that both read
+a row cannot both send it. A send that fails is tried again further apart each time
+(RETRY_AFTER_MIN: 1, 5, 15 and 60 minutes, then hours; a retry that lands in quiet hours waits for
+7 AM), so a few minutes of Resend errors at 7 AM lose nothing. After MAX_ATTEMPTS tries, about
+eight hours of them, the row is left unsent with its error for a person to look at, and the log
+says so as an error.
 
 BEST-EFFORT HOLDING: a row that cannot be written (the table missing on a database that has not had
 the DDL yet) is sent at once instead. Late is better than lost, and at night is better than never.
@@ -47,7 +51,8 @@ log = logging.getLogger("portal.held_emails")
 TABLE = "public.portal_held_emails"
 QUIET_FROM_HOUR = 20          # 8 PM Central
 QUIET_UNTIL_HOUR = 7          # 7 AM Central
-MAX_ATTEMPTS = 5
+RETRY_AFTER_MIN = (1, 5, 15, 60, 60, 120, 120, 120)   # minutes after each failed try
+MAX_ATTEMPTS = len(RETRY_AFTER_MIN) + 1
 DRAIN_EVERY_S = 60
 KEEP_SENT_DAYS = 30
 _BATCH = 50
@@ -122,13 +127,19 @@ def hold(*, step: str, to_email: str, subject: str, html: str, proposal_id: Opti
         return False
 
 
-def _claim(row_id: int) -> Optional[dict[str, Any]]:
-    """Take one due row for this pass: attempts + 1, only while it is still unsent and under the
-    limit. None when another pass already has it."""
+def _claim(row_id: int, attempts: int) -> Optional[dict[str, Any]]:
+    """Take one due row for this pass: attempts + 1, only while it is still unsent, under the limit
+    and still at the `attempts` this pass read. None when another pass already has it."""
     return db.q1(
         "update " + TABLE + " set attempts = attempts + 1 where id = %s and sent_at is null "
-        "and attempts < %s returning id, step, to_email, subject, html, reply_to, headers, "
-        "attachments, attempts", (int(row_id), MAX_ATTEMPTS))
+        "and attempts = %s and attempts < %s returning id, step, to_email, subject, html, "
+        "reply_to, headers, attachments, attempts", (int(row_id), int(attempts), MAX_ATTEMPTS))
+
+
+def _retry_at(now: datetime, attempts: int) -> datetime:
+    """When a row that has failed `attempts` times is tried next, out of quiet hours."""
+    wait = RETRY_AFTER_MIN[min(max(int(attempts), 1), len(RETRY_AFTER_MIN)) - 1]
+    return release_at(now + timedelta(minutes=wait))
 
 
 def drain(now: Optional[datetime] = None, limit: int = _BATCH) -> int:
@@ -138,7 +149,7 @@ def drain(now: Optional[datetime] = None, limit: int = _BATCH) -> int:
     now = now or _now()
     try:
         due = db.qall(
-            "select id from " + TABLE + " where sent_at is null and hold_until <= %s "
+            "select id, attempts from " + TABLE + " where sent_at is null and hold_until <= %s "
             "and attempts < %s order by id limit %s", (now, MAX_ATTEMPTS, int(limit)))
     except Exception as exc:  # noqa: BLE001 — tried again on the next pass
         log.warning("held emails not read (%s)", type(exc).__name__)
@@ -146,7 +157,7 @@ def drain(now: Optional[datetime] = None, limit: int = _BATCH) -> int:
     sent = 0
     for r in due or []:
         try:
-            row = _claim(int(r["id"]))
+            row = _claim(int(r["id"]), int(r.get("attempts") or 0))
             if not row:
                 continue
             ok = email_sender._send([row["to_email"]], row["subject"], row["html"],
@@ -158,9 +169,13 @@ def drain(now: Optional[datetime] = None, limit: int = _BATCH) -> int:
                            "where id = %s", (now, int(row["id"])))
                 sent += 1
             else:
-                db.execute("update " + TABLE + " set last_error = %s where id = %s",
-                           ("send failed", int(row["id"])))
-                log.warning("held email %s not sent (attempt %s)", row["id"], row.get("attempts"))
+                tries = int(row.get("attempts") or 0)
+                db.execute("update " + TABLE + " set last_error = %s, hold_until = %s "
+                           "where id = %s", ("send failed", _retry_at(now, tries), int(row["id"])))
+                if tries >= MAX_ATTEMPTS:
+                    log.error("held email %s given up after %s tries", row["id"], tries)
+                else:
+                    log.warning("held email %s not sent (attempt %s)", row["id"], tries)
         except Exception as exc:  # noqa: BLE001 — one bad row never stops the rest
             log.warning("held email %s failed (%s)", r.get("id"), type(exc).__name__)
     if sent:

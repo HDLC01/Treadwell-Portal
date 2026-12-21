@@ -96,16 +96,53 @@ def test_a_held_email_survives_a_restart_with_its_attachment(world):
     assert _held()[0]["sent_at"] is not None
 
 
-def test_a_failed_send_is_tried_again_then_left_with_its_error(world):
+def test_a_failed_send_is_tried_again_further_apart_then_left_with_its_error(world):
+    """A few minutes of Resend errors at 7 AM must not lose a night's emails: the tries spread out
+    over hours (1, 5, 15, 60 minutes and on), and only then is the row left for a person."""
+    from datetime import timedelta
     held_emails.hold(step="question", to_email="kyle@wetreadwell.com", subject="S",
                      html="<p>b</p>", hold_until=central(16, 7, 0))
     world.state["send_ok"] = False
-    for minute in range(held_emails.MAX_ATTEMPTS + 2):
-        held_emails.drain(central(16, 7, minute))
+    at, minute = central(16, 7, 0), timedelta(minutes=1)
+    held_emails.drain(at)
+    assert len(world.sent) == 1
+    for n, wait in enumerate(held_emails.RETRY_AFTER_MIN, start=2):
+        held_emails.drain(at + timedelta(minutes=wait) - minute)
+        assert len(world.sent) == n - 1, "not before its wait (%s minutes)" % wait
+        at += timedelta(minutes=wait)
+        held_emails.drain(at)
+        assert len(world.sent) == n, "tried again after %s minutes" % wait
     assert len(world.sent) == held_emails.MAX_ATTEMPTS
+    assert at - central(16, 7, 0) >= timedelta(hours=8), "still trying hours later"
+    for later in range(1, 4):
+        held_emails.drain(at + timedelta(hours=later))
     [row] = _held()
     assert row["sent_at"] is None and row["attempts"] == held_emails.MAX_ATTEMPTS
     assert row["last_error"]
+    world.state["send_ok"] = True
+    held_emails.drain(central(17, 7, 0))
+    assert len(world.sent) == held_emails.MAX_ATTEMPTS, "left alone once given up"
+
+
+def test_a_retry_that_would_fall_in_quiet_hours_waits_for_7am(world):
+    held_emails.hold(step="question", to_email="kyle@wetreadwell.com", subject="S",
+                     html="<p>b</p>", hold_until=central(16, 19, 59))
+    world.state["send_ok"] = False
+    held_emails.drain(central(16, 19, 59))
+    world.state["send_ok"] = True
+    for minute in range(0, 60, 5):
+        held_emails.drain(central(16, 20, minute))
+    held_emails.drain(central(17, 6, 59))
+    assert len(world.sent) == 1, "not again in the night"
+    assert held_emails.drain(central(17, 7, 0)) == 1
+
+
+def test_a_row_another_pass_already_took_is_not_sent_twice(world):
+    held_emails.hold(step="question", to_email="kyle@wetreadwell.com", subject="S",
+                     html="<p>b</p>", hold_until=central(16, 7, 0))
+    [row] = _held()
+    assert held_emails._claim(row["id"], 0) is not None
+    assert held_emails._claim(row["id"], 0) is None, "the second pass read attempts=0 too"
 
 
 def test_a_10pm_question_is_a_held_row_per_person_and_goes_at_7am(world):
