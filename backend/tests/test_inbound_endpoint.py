@@ -403,7 +403,8 @@ def test_a_verified_customer_reply_is_one_message_row_keyed_on_the_email(env, ou
     post(env, [f"{TOKEN}@{PRIMARY}"], CUSTOMER)
     assert [(e["event_type"], e["actor_email"], e["event_key"]) for e in outbox] == [
         ("customer_message", CUSTOMER, "email:em_test_1")]
-    assert outbox[0]["detail"] == {"source": "email", "author": CUSTOMER}
+    assert outbox[0]["detail"]["source"] == "email" and outbox[0]["detail"]["author"] == CUSTOMER
+    assert outbox[0]["detail"]["preview"] == "Sounds good, go ahead."
     assert outbox[0]["emailed"] == ["bids@wetreadwell.com"]
 
 

@@ -91,6 +91,7 @@ def test_a_customer_question_is_one_row_naming_its_author(world):
     ev = out["events"][0]
     assert ev["actor_kind"] == "customer" and ev["actor_email"] == DANA
     assert ev["detail"]["author"] == DANA and ev["emailed"] == [KYLE]
+    assert ev["detail"]["preview"] == "Is the cove base included?"
     assert ev["project_name"] == "Acme HQ" and ev["occurred_at"]
     assert out["max_id"] == ev["id"]
 

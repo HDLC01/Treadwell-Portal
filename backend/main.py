@@ -1242,7 +1242,8 @@ async def api_post_question(token: str, request: Request) -> JSONResponse:
     )
     # The bell's line (#974): who wrote it, and who this email already reached.
     staff_events.record(p["proposal_id"], "customer_message", actor_kind="customer",
-                        actor_email=who, detail={"source": "chat", "author": who},
+                        actor_email=who,
+                        detail={"source": "chat", "author": who, "preview": text[:200]},
                         emailed=emailed or (),
                         key=f"msg:{(row or {}).get('id')}" if (row or {}).get("id") else None)
     # `who` is this session, and this row is theirs — but route it through the same serializer
@@ -3943,7 +3944,8 @@ async def api_inbound_resend(request: Request):
     if verified:
         staff_events.record(pid, "customer_message", actor_kind="customer",
                             actor_email=from_email,
-                            detail={"source": "email", "author": from_email},
+                            detail={"source": "email", "author": from_email,
+                                    "preview": (body_txt or "")[:200]},
                             emailed=emailed or (), key=f"email:{email_id}")
     return _json({"ok": True, "verified": verified})
 

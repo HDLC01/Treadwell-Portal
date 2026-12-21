@@ -45,3 +45,20 @@ def test_an_unknown_actor_is_the_system_and_long_text_is_cut(outbox):
     assert ev["actor_kind"] == "system"
     assert len(ev["detail"]["note"]) <= 600 and "skip" not in ev["detail"]
     assert ev["detail"]["n"] == 3
+
+
+def test_both_tables_are_granted_to_portal_app_in_schema_and_in_the_prod_file():
+    """Prod connects as portal_app, which does not bypass RLS, and applies security_prod.sql by
+    hand: a grant or policy missing from either file makes the table read as empty on prod only.
+    The blocks sit above the hand-applied follow-up sections, which must stay grant-free."""
+    import pathlib
+    root = pathlib.Path(__file__).resolve().parents[1]
+    schema = (root / "schema.sql").read_text(encoding="utf-8")
+    prod = (root / "security_prod.sql").read_text(encoding="utf-8")
+    for table in ("portal_staff_events", "portal_held_emails"):
+        assert "create table if not exists public.%s" % table in schema
+        assert "alter table public.%s enable row level security" % table in schema
+        for text in (schema, prod):
+            assert "grant select, insert, update, delete on public.%s to portal_app" % table in text
+            assert "create policy portal_app_rw on public.%s" % table in text
+        assert schema.index("public.%s" % table) < schema.index("-- == Remind-only follow-ups")
