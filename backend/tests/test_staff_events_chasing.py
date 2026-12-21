@@ -74,6 +74,18 @@ def test_a_failed_note_still_writes_its_row_once_by_key(world, outbox):
     assert rows[0]["emailed"] == [] and rows[1]["emailed"] == [KYLE]
 
 
+def test_a_scope_groups_note_names_the_open_scope_for_the_bell(outbox):
+    """A group's Follow-ups done note lives on its home scope, which may be approved or paused:
+    the row names the open scope the email's button opens (rules.group_view's link)."""
+    from types import SimpleNamespace
+    due = SimpleNamespace(template=rules.ESTIMATOR_TEMPLATE, rule_key="est:g1:1")
+    fw._record_staff_event({"proposal_id": "d-home", "link_proposal_id": "d-open"}, due,
+                           {"step": rules.NOT_OPENED, "sent": 2}, [KYLE])
+    [row] = _rows(outbox, "followups_done")
+    assert row["proposal_id"] == "d-home"
+    assert row["detail"] == {"step": rules.NOT_OPENED, "sent": 2, "link_proposal_id": "d-open"}
+
+
 def test_the_note_switched_off_writes_no_row(world, outbox):
     import followup_settings as fs
     f = world([_solo()], settings=dict(fs.DEFAULTS, estimator_on=False))

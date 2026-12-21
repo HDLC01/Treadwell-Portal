@@ -260,6 +260,10 @@ def _record_staff_event(p: dict, due, info: dict | None, delivered: list) -> Non
         kind = "followups_done"
         info = info or {}
         detail = {"step": info.get("step"), "sent": int(info.get("sent") or 0)}
+        if p.get("link_proposal_id"):
+            # A scope group's note lives on its home scope, which may be approved or paused: the
+            # bell card opens the open scope the email's button opens.
+            detail["link_proposal_id"] = p["link_proposal_id"]
     else:
         return
     pid = p["proposal_id"]
