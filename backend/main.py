@@ -4090,6 +4090,21 @@ def _record_sent(proposal_id: str, rev_no: Optional[int], by: Optional[str], rea
         emailed=staff_emailed or (), key=f"sent:{proposal_id}:{rev}")
 
 
+def _record_approval_cleared(proposal_id: str, rev_no: int, existing: dict,
+                             by: Optional[str]) -> None:
+    """The outbox row for a Revision that cleared an approval AFTER the Customer sent or paid the
+    deposit (#975): the money now sits against a price nobody has approved, which Billing needs to
+    hear. A deposit only invoiced (`pending`), or no deposit, writes nothing."""
+    deposit = str((existing or {}).get("deposit_status") or "").strip().lower()
+    if deposit not in ("submitted", "received"):
+        return
+    staff_events.record(
+        proposal_id, "approval_cleared",
+        actor_kind="staff", actor_email=by if by and "@" in str(by) else None,
+        detail={"revision_no": int(rev_no), "deposit_status": deposit, "by": by},
+        key=f"approval_cleared:{proposal_id}:{int(rev_no)}")
+
+
 @app.post("/api/admin/publish")
 async def admin_publish(request: Request) -> JSONResponse:
     """Publish a proposal to the portal: read the draft (shared DB), mint a token
@@ -4214,6 +4229,7 @@ async def admin_publish(request: Request) -> JSONResponse:
                     f"Revision {rev_no} replaces the previous version. Your earlier approval "
                     f"has been recorded for reference, and this revision needs a new approval.",
                     msg_type="system")
+                _record_approval_cleared(draft_id, rev_no, existing, by)
         elif rev_no:
             # Re-send of the FIRST revision (e.g. adding a recipient). Just re-point.
             db.reset_for_revision(draft_id, rev_no)
@@ -5193,7 +5209,9 @@ def admin_proposal_status(request: Request) -> JSONResponse:
         waiting = db.unanswered_by_proposal()
     except Exception as exc:  # noqa: BLE001 — the rest of the read still stands
         log.warning("[proposal-status] unanswered read failed: %s", type(exc).__name__)
-        waiting = {}
+        # UNKNOWN, not "nothing waiting" (#975): the bell neither raises nor clears a question
+        # it cannot see, where a 0 here would have read every question as answered.
+        waiting = None
     out = []
     for r in rows:
         pid = r["proposal_id"]
@@ -5205,13 +5223,19 @@ def admin_proposal_status(request: Request) -> JSONResponse:
             "proposal_status": r.get("proposal_status"),
             "approved_at": _iso(r.get("approved_at")),
             "deposit_status": r.get("deposit_status"),
+            # Whether a deposit is due at all (#975: the bell's "deposit not in" check). A job
+            # that takes none, unless staff raised an invoice anyway (deposit_requested_at).
+            "deposit_required": r.get("deposit_required"),
+            "deposit_requested_at": _iso(r.get("deposit_requested_at")),
             "assigned_estimator": r.get("assigned_estimator"),
             "estimator_email": r.get("estimator_email"),
             "scope_group": r.get("scope_group") or None,
             "scope_label": (r.get("scope_label") or None) if grouped else None,
             "followup_state": {"paused_until": _iso(r.get("followup_paused_until"))},
-            "oldest_unanswered_at": _iso((waiting.get(pid) or {}).get("oldest")),
-            "unanswered": int((waiting.get(pid) or {}).get("n") or 0),
+            "oldest_unanswered_at": (None if waiting is None
+                                     else _iso((waiting.get(pid) or {}).get("oldest"))),
+            "unanswered": (None if waiting is None
+                           else int((waiting.get(pid) or {}).get("n") or 0)),
         })
     return _json({"ok": True, "proposals": out})
 

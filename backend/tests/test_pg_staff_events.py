@@ -183,6 +183,14 @@ def test_the_slim_status_read(world):
     assert rows["p1"]["oldest_unanswered_at"] and rows["p2"]["oldest_unanswered_at"] is None
     assert rows["p1"]["estimator_email"] == KYLE
     assert rows["p2"]["followup_state"]["paused_until"].startswith("2027-02-01")
+    # #975: whether a deposit is due, for the bell's 7-day "deposit not in" check.
+    assert rows["p1"]["deposit_required"] is True and rows["p1"]["deposit_requested_at"] is None
+    db.execute("update public.portal_proposals set deposit_required = false, "
+               "deposit_requested_at = '2026-12-16 15:00+00' where proposal_id = 'p2'")
+    rows = {x["proposal_id"]: x for x in _admin(world, "get", "/api/admin/proposal-status")
+            .json()["proposals"]}
+    assert rows["p2"]["deposit_required"] is False
+    assert rows["p2"]["deposit_requested_at"].startswith("2026-12-16T15:00")
     db.delete_proposal("p2")
     rows = {x["proposal_id"] for x in _admin(world, "get", "/api/admin/proposal-status")
             .json()["proposals"]}

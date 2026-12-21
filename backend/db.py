@@ -940,6 +940,8 @@ def list_proposal_status() -> list[dict[str, Any]]:
         "p.deposit_status, p.assigned_estimator, p.followup_paused_until, p.created_at, "
         "p.followup_enrolled_at, "
         "coalesce(p.assigned_estimator, d.owner_email, p.published_by) as estimator_email, "
+        "(pj.j ->> 'deposit_required')::boolean as deposit_required, "
+        "(pj.j ->> 'deposit_requested_at')::timestamptz as deposit_requested_at, "
         "(pj.j ->> 'last_sent_at')::timestamptz as last_sent_at, "
         "(pj.j ->> 'scope_group') as scope_group, "
         "(pj.j ->> 'scope_label') as scope_label "

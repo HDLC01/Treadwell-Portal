@@ -60,6 +60,10 @@ TYPES = (
     "contacts_received",      # the Customer sent project contacts (every submit)
     "customer_message",       # a Customer question, in chat or by email reply (never an auto-reply)
     "proposal_deleted",       # staff deleted the proposal in the portal
+    # #975, chasing: written by the follow-up worker and the publish path.
+    "followups_done",         # the estimator's "Follow-ups done" note (the Tell the estimator switch)
+    "scope_decision",         # "Decide the other scopes": the first raise and each re-nag
+    "approval_cleared",       # a Revision cleared an approval after the deposit was sent or paid
 )
 ACTORS = ("customer", "staff", "system")
 _DETAIL_TEXT_MAX = 600
