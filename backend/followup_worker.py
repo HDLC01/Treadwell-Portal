@@ -39,6 +39,7 @@ import db
 import email_sender
 import followup_rules as rules
 import followup_settings
+import staff_events
 
 log = logging.getLogger("portal")
 
@@ -233,11 +234,49 @@ def _send_staff(p: dict, due, info: dict | None = None) -> bool:
     """An estimator email. `p` may be a scope group's synthetic proposal (rules.group_view): it then
     carries `scopes`, which the email lists, and `link_proposal_id`, an OPEN scope for the button.
 
-    `info` is the plan's {step, sent} for the estimator's "follow-ups are done" note."""
+    `info` is the plan's {step, sent} for the estimator's "follow-ups are done" note.
+
+    EVERY CALL ALSO WRITES THE BELL'S OUTBOX ROW (#975): `followups_done` or `scope_decision`,
+    whether or not the email landed (nobody to email, Resend down), keyed on the follow-up's own
+    rule key, so the caller's retry after a failed email writes nothing new (the key is unique)."""
+    delivered = _deliver_staff(p, due, info)
+    _record_staff_event(p, due, info, delivered)
+    return bool(delivered)
+
+
+def _record_staff_event(p: dict, due, info: dict | None, delivered: list) -> None:
+    """The outbox row for an estimator note (#975). Plain words for the card, never a token."""
+    if due.template == "staff_scope_decision":
+        kind = "scope_decision"
+        dec = p.get("_decision") or {}
+        # The first raise is key 'sd:...'; each re-nag is 'sdn:<task>:<n>' (_renag_decision).
+        parts = str(due.rule_key or "").split(":")
+        reminder = int(parts[-1]) if parts[0] == "sdn" and parts[-1].isdigit() else 0
+        detail = {"reminder": reminder,
+                  "scopes": [str(s.get("label") or "Proposal") for s in dec.get("scopes") or []
+                             if isinstance(s, dict)],
+                  "link_proposal_id": p.get("link_proposal_id")}
+    elif due.template == rules.ESTIMATOR_TEMPLATE:
+        kind = "followups_done"
+        info = info or {}
+        detail = {"step": info.get("step"), "sent": int(info.get("sent") or 0)}
+        if p.get("link_proposal_id"):
+            # A scope group's note lives on its home scope, which may be approved or paused: the
+            # bell card opens the open scope the email's button opens.
+            detail["link_proposal_id"] = p["link_proposal_id"]
+    else:
+        return
+    pid = p["proposal_id"]
+    staff_events.record(pid, kind, actor_kind="system", detail=detail, emailed=delivered or (),
+                        key=f"staff:{pid}:{due.rule_key}")
+
+
+def _deliver_staff(p: dict, due, info: dict | None = None) -> list:
+    """The email itself: the addresses it DELIVERED to, [] when it reached nobody."""
     to = _staff_recipients(p)
     if not to:
         log.info("[followup] no staff recipient for %s", p["proposal_id"])
-        return False
+        return []
     pid = p["proposal_id"]
     link_pid = p.get("link_proposal_id") or pid
     project = p.get("project_name") or "this project"
@@ -290,13 +329,16 @@ def _send_staff(p: dict, due, info: dict | None = None) -> bool:
         body += (f"<p>This project has several proposals. Still open: "
                  f"<strong>{_scope_names(p.get('scopes'))}</strong>.</p>")
     try:
-        # notify_team returns the addresses it DELIVERED to; falsy means release and retry.
-        return bool(email_sender.notify_team(
+        # notify_team returns the addresses it DELIVERED to; empty means release and retry.
+        sent = email_sender.notify_team(
             subject, body, recipients=to, reply_link=crm_url, proposal_id=link_pid,
-            reply_to=email_sender.proposal_reply_to(token)))
+            reply_to=email_sender.proposal_reply_to(token))
+        if isinstance(sent, (list, tuple, set)):
+            return list(sent)
+        return list(to) if sent else []     # a sender that answers a bool (older stubs)
     except Exception as exc:  # noqa: BLE001
         log.warning("[followup] staff note failed for %s: %s", pid, exc)
-        return False
+        return []
 
 
 # What each reminder says once it is in the conversation, written for the person who RECEIVED it.
