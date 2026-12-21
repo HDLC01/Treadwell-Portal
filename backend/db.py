@@ -107,6 +107,14 @@ def get_proposal(proposal_id: str) -> Optional[dict[str, Any]]:
     return q1("select * from public.portal_proposals where proposal_id = %s", (proposal_id,))
 
 
+def draft_owner_email(proposal_id: str) -> Optional[str]:
+    """Who created the Project (drafts.owner_email, written once at the first save): the middle of
+    the full estimator order, assigned estimator, else creator, else publisher (#976; the same
+    coalesce the board and the status read use). A deleted draft still names its creator."""
+    row = q1("select owner_email from public.drafts where id = %s", (proposal_id,))
+    return (row or {}).get("owner_email") or None
+
+
 def list_proposals_by_email(email: str) -> list[dict[str, Any]]:
     """All proposals tied to a (verified) email — the account/dashboard view.
     Matches the primary customer_email OR any added recipient, so a person sent

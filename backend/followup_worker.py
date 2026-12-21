@@ -330,9 +330,11 @@ def _deliver_staff(p: dict, due, info: dict | None = None) -> list:
                  f"<strong>{_scope_names(p.get('scopes'))}</strong>.</p>")
     try:
         # notify_team returns the addresses it DELIVERED to; empty means release and retry.
+        # Held in quiet hours (#976, decision 9 on the tool's #967): a held copy counts as
+        # delivered, so the tick neither retries it nor raises it again.
         sent = email_sender.notify_team(
             subject, body, recipients=to, reply_link=crm_url, proposal_id=link_pid,
-            reply_to=email_sender.proposal_reply_to(token))
+            reply_to=email_sender.proposal_reply_to(token), hold_quiet=True)
         if isinstance(sent, (list, tuple, set)):
             return list(sent)
         return list(to) if sent else []     # a sender that answers a bool (older stubs)

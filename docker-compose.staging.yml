@@ -76,6 +76,16 @@ services:
       # so a forged staff reply could pass as us. Staff reply from the portal; an emailed staff reply
       # is forwarded to the roster instead. Turn back on once SPF/DKIM are fixed.
       INBOUND_STAFF_EMAIL_POSTS: "false"
+      # The proposal tool's bell asks this portal to email an Urgent item nobody read in 15 minutes
+      # (POST /api/admin/staff-alert, #976). OFF here so a bell check on staging never emails a
+      # real person. To check it: STAFF_ALERT_EMAILS=on in /opt/treadwell-portal-staging/.env, AND
+      # the tool limited to fixture users (BELL_WORKER_ONLY), then off again.
+      STAFF_ALERT_EMAILS: "${STAFF_ALERT_EMAILS:-off}"
+      # The Project's estimator on the approved, approve-several, deposit and contacts emails, and
+      # the creator or publisher when nobody is assigned (#976). OFF here: a Test project's
+      # estimator is a real person. To check it, FULL_ESTIMATOR_EMAILS=on in .env on a Test
+      # project assigned to a fixture user, then off again.
+      FULL_ESTIMATOR_EMAILS: "${FULL_ESTIMATOR_EMAILS:-off}"
     networks:
       - shared
 

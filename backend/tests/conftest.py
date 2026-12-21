@@ -123,11 +123,17 @@ def _approve_single_without_a_lock(request, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _no_notify_roster(request, monkeypatch):
+    # #976: the full estimator on the step emails is on unless a test switches it off.
+    monkeypatch.delenv("FULL_ESTIMATOR_EMAILS", raising=False)
     if "realdb" in request.keywords:
         return
     import db
     monkeypatch.setattr(db, "list_notify_recipients", lambda: [], raising=False)
     monkeypatch.setattr(db, "list_notify_overrides", lambda pid: [], raising=False)
+    # #976: the creator half of the full estimator (main._estimator_of), read on the approval,
+    # deposit, contacts and question emails when nobody is assigned. Guarded and slow without a
+    # database, for the reason above; None is "no creator recorded", which falls to the publisher.
+    monkeypatch.setattr(db, "draft_owner_email", lambda pid: None, raising=False)
 
 
 # ── the staff-event outbox (#974) ────────────────────────────────────────────
