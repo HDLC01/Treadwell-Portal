@@ -13,6 +13,7 @@ import httpx
 
 import config
 import followup_settings
+import held_emails
 
 log = logging.getLogger("portal.email")
 
@@ -1021,6 +1022,13 @@ def bucket_notify_rows(rows, step) -> tuple[list[str], list[str], list[str]]:
     return general, opt_ins, suppressed
 
 
+# The bell's own alert (#976, spec #967): an Urgent item on the proposal tool's bell that nobody
+# read within 15 minutes. NOT a roster step, so it is no column on the Notification Sending page:
+# the tool's routing chose the people, and the roster never governs who gets it. The staff alert
+# endpoint (main.admin_staff_alert) accepts a notify step or this one, and nothing else.
+ALERT_STEP = "bell_alert"
+STAFF_ALERT_STEPS: tuple[str, ...] = NOTIFY_STEP_IDS + (ALERT_STEP,)
+
 # Steps that must never be left reaching nobody. See `step_reach`.
 #
 # 'sent' carries the DELIVERY-FAILURE alert as well as the good news: admin_publish sends it with
@@ -1242,7 +1250,8 @@ def notify_team(subject: str, body_html: str, kind: str = "general",
                 proposal_id: str | None = None, reply_to: str | None = None,
                 token: str | None = None, project: str | None = None,
                 assigned_estimator: str | None = None,
-                attachments: list[tuple[str, bytes]] | None = None) -> list[str]:
+                attachments: list[tuple[str, bytes]] | None = None,
+                hold_quiet: bool = False) -> list[str]:
     """Email the internal team, ONE MESSAGE PER PERSON. `recipients` (explicit) wins;
     otherwise resolve by `kind` — a CRM STEP id from NOTIFY_STEPS, naming which moment this is —
     from the UI-managed roster, applying this proposal's per-project overrides (`proposal_id`).
@@ -1264,7 +1273,15 @@ def notify_team(subject: str, body_html: str, kind: str = "general",
     that bool is the point of the loop below: per-address delivery status is the whole
     reason this is not BCC, and discarding it here would leave a future "the roster
     copy to Kyle bounced" with nothing to read. The nine other call sites (main.py)
-    ignore the return entirely."""
+    ignore the return entirely.
+
+    `hold_quiet` (#976, decision 9 on the tool's #967): in quiet hours (a weekday 8 PM to 7 AM
+    Central, or the weekend) each person's copy goes into the held-email queue instead, whole,
+    attachments and threading headers included, and the drain sends it at 7 AM. Only the staff
+    email about a Customer's message and the follow-up worker's staff emails pass it. A held copy
+    counts as delivered: it will go, unconditionally, and the outbox's "already emailed" list is
+    what keeps the tool's own Urgent email from reaching the same person twice. A copy the queue
+    cannot take is sent at once."""
     # The call site passes the EVENT ("Proposal APPROVED — Nearman Creek"). That stays the
     # heading inside the email; the outgoing subject becomes the project, so every update
     # about one job lands in one conversation. Without a project there is no thread to join.
@@ -1324,7 +1341,14 @@ def notify_team(subject: str, body_html: str, kind: str = "general",
     headers = project_thread_headers(token)
     wrapped = _wrap(heading, body_html)
     delivered: list[str] = []
+    hold_until = held_emails.release_at() if hold_quiet and held_emails.is_quiet() else None
     for addr in to:
+        if hold_until is not None and held_emails.hold(
+                step=kind, to_email=addr, subject=subject, html=wrapped,
+                proposal_id=proposal_id, reply_to=reply_to, headers=headers,
+                attachments=attachments, hold_until=hold_until):
+            delivered.append(addr)
+            continue
         # One dead address must never silence the rest of the team, so each send is its own
         # attempt. _send already swallows transport errors and returns False; the try is for the
         # failure it cannot swallow, because five of the main.py call sites are NOT wrapped and a
