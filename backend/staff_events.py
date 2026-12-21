@@ -146,7 +146,9 @@ def list_after(after: int, limit: int = 500) -> list[dict[str, Any]]:
     the same rows. The project name rides along for the card (a deleted proposal keeps its own)."""
     return db.qall(
         "select e.id, e.event_type, e.proposal_id, e.occurred_at, e.actor_kind, e.actor_email, "
-        "e.detail, e.emailed, p.project_name, p.scope_label "
+        # scope_label through to_jsonb: a column prod may get after the code (schema.sql's note),
+        # and one missing column must not turn every outbox read into a 503.
+        "e.detail, e.emailed, p.project_name, (to_jsonb(p) ->> 'scope_label') as scope_label "
         "from " + TABLE + " e "
         "left join public.portal_proposals p on p.proposal_id = e.proposal_id "
         "where e.id > %s order by e.id limit %s",

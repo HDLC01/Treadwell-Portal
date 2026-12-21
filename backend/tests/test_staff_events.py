@@ -62,3 +62,59 @@ def test_both_tables_are_granted_to_portal_app_in_schema_and_in_the_prod_file():
             assert "grant select, insert, update, delete on public.%s to portal_app" % table in text
             assert "create policy portal_app_rw on public.%s" % table in text
         assert schema.index("public.%s" % table) < schema.index("-- == Remind-only follow-ups")
+
+
+# ── review fixes (#974) ───────────────────────────────────────────────────────────────────────
+def test_the_outbox_read_survives_a_database_without_the_scope_columns(monkeypatch):
+    """scope_label is a column prod may get after the code (schema.sql's note): read through
+    to_jsonb like every such column, or one missing column turns every outbox read into a 503."""
+    seen = []
+    monkeypatch.setattr(staff_events.db, "qall", lambda sql, params=None: seen.append(sql) or [])
+    staff_events.list_after(0, 10)
+    assert "p.scope_label" not in seen[0]
+    assert "to_jsonb(p) ->> 'scope_label'" in seen[0]
+
+
+def _service(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    import main
+    monkeypatch.setattr(main, "_admin_ok", lambda request: True)
+    return main, TestClient(main.app, raise_server_exceptions=False)
+
+
+def test_a_body_that_is_not_an_object_is_a_bad_request_not_a_crash(monkeypatch, outbox):
+    main, client = _service(monkeypatch)
+    r = client.post("/api/admin/staff-events/prune", json=[1, 2])
+    assert r.status_code == 400, r.text
+    monkeypatch.setattr(main.db, "get_proposal", lambda pid: {"proposal_id": pid})
+    monkeypatch.setattr(main.db, "set_deposit_status", lambda pid, s: None)
+    monkeypatch.setattr(main.db, "add_message", lambda *a, **k: None)
+    monkeypatch.setattr(main.email_sender, "notify_team", lambda *a, **k: [])
+    monkeypatch.setattr(main, "_notify_customer", lambda *a, **k: None)
+    r = client.post("/api/admin/proposal/p1/deposit-received", json=None)
+    assert r.status_code == 200, r.text
+    assert outbox[-1]["event_type"] == "deposit_received" and outbox[-1]["actor_email"] is None
+
+
+def test_deposit_received_does_its_blocking_work_off_the_event_loop(monkeypatch, outbox):
+    """The route is async only to read `by`; its database writes and Resend calls must not hold
+    up every other portal request while they wait."""
+    import asyncio
+    main, client = _service(monkeypatch)
+    where = []
+
+    def blocking(*a, **k):
+        try:
+            asyncio.get_running_loop()
+            where.append("event loop")
+        except RuntimeError:
+            where.append("thread")
+    monkeypatch.setattr(main.db, "get_proposal", lambda pid: {"proposal_id": pid})
+    monkeypatch.setattr(main.db, "set_deposit_status", blocking)
+    monkeypatch.setattr(main.db, "add_message", lambda *a, **k: None)
+    monkeypatch.setattr(main.email_sender, "notify_team", lambda *a, **k: blocking() or [])
+    monkeypatch.setattr(main, "_notify_customer", lambda *a, **k: blocking())
+    r = client.post("/api/admin/proposal/p1/deposit-received", json={"by": "kyle@wetreadwell.com"})
+    assert r.status_code == 200, r.text
+    assert where == ["thread", "thread", "thread"]

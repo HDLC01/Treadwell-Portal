@@ -107,9 +107,11 @@ def _json(data: dict, status: int = 200) -> JSONResponse:
 
 async def _body(request: Request) -> dict:
     try:
-        return await request.json()
+        data = await request.json()
     except Exception:  # noqa: BLE001 — malformed/empty body
         return {}
+    # Every caller reads it with .get(): a JSON list or null is no body at all, not a 500.
+    return data if isinstance(data, dict) else {}
 
 
 def _client_ip(request: Request) -> str:
@@ -5164,10 +5166,23 @@ async def admin_staff_events_prune(request: Request) -> JSONResponse:
     return _json({"ok": True, "deleted": deleted})
 
 
+def _is_sent(r: dict) -> bool:
+    """Has a send of this proposal reached the Customer, for the bell's bid-date check?
+
+    A scope of a group: only its combined email, which stamps last_sent_at only when somebody got
+    it. Any other proposal: a publish stamps last_sent_at even when every address failed (the card
+    shows the attempt), but enrols in follow-ups only when an email was delivered, so a stamp with
+    no enrolment is a send that reached nobody. A row with neither predates both stamps and was
+    sent the old way."""
+    if r.get("scope_group"):
+        return bool(r.get("last_sent_at"))
+    return not (r.get("last_sent_at") and not r.get("followup_enrolled_at"))
+
+
 @app.get("/api/admin/proposal-status")
 def admin_proposal_status(request: Request) -> JSONResponse:
     """The slim read the bell's own checks use instead of the whole board (#974): per live
-    proposal, whether it is SENT (a scope of a group is sent only at its combined email), its
+    proposal, whether it is SENT (see _is_sent), its
     status, when it was approved, its deposit status, its estimator, its follow-up pause, and when
     the oldest of the Customer's unanswered messages was written (an out-of-office is never a
     question, the server's signed-contract row is never an answer)."""
@@ -5186,7 +5201,7 @@ def admin_proposal_status(request: Request) -> JSONResponse:
         out.append({
             "proposal_id": pid,
             "project_name": r.get("project_name"),
-            "sent": not (grouped and not r.get("last_sent_at")),
+            "sent": _is_sent(r),
             "proposal_status": r.get("proposal_status"),
             "approved_at": _iso(r.get("approved_at")),
             "deposit_status": r.get("deposit_status"),
@@ -7315,10 +7330,16 @@ def admin_signed_contract_pdf(proposal_id: str, request: Request):
 async def admin_deposit_received(proposal_id: str, request: Request) -> JSONResponse:
     if not _admin_ok(request):
         return _json({"ok": False, "error": "unauthorized"}, 401)
+    # Who marked it, for the bell (#974). An older tool sends no body; the row then has no actor.
+    # Async only to read that; the database writes and Resend calls run in the threadpool, as they
+    # did when this route was sync, so other requests do not wait on them.
+    by = _cap((await _body(request)).get("by"), 120) or None
+    return await run_in_threadpool(_deposit_received_sync, proposal_id, by)
+
+
+def _deposit_received_sync(proposal_id: str, by: Optional[str]) -> JSONResponse:
     if not db.get_proposal(proposal_id):
         return _json({"ok": False, "error": "not_found"}, 404)
-    # Who marked it, for the bell (#974). An older tool sends no body; the row then has no actor.
-    by = _cap((await _body(request)).get("by"), 120) or None
     db.set_deposit_status(proposal_id, "received")
     # Prompt the customer, in-thread, for the project contacts we now need.
     #

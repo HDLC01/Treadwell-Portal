@@ -202,6 +202,27 @@ def test_a_scope_awaiting_its_combined_send_is_not_sent(world):
     assert rows["s1"]["sent"] is True
 
 
+def test_a_send_that_reached_nobody_is_not_sent_until_one_does(world, monkeypatch):
+    """A publish stamps last_sent_at even when every address failed; the bell's bid-date check
+    must still treat that Project as unsent, or its "Bid date today" and "Overdue" go quiet while
+    the Customer has nothing."""
+    db.execute("insert into public.drafts (id, data) values ('p3', %s)",
+               (Jsonb(dict(_draft(), contact_email=DANA, contact_name="Dana")),))
+    monkeypatch.setattr(email_sender, "_send", lambda *a, **k: False)
+    r = _admin(world, "post", "/api/admin/publish", json={"draft_id": "p3", "by": KYLE})
+    assert r.status_code == 200 and r.json()["emailed"] == [], r.text
+    rows = {x["proposal_id"]: x for x in _admin(world, "get", "/api/admin/proposal-status")
+            .json()["proposals"]}
+    assert rows["p3"]["sent"] is False
+
+    monkeypatch.setattr(email_sender, "_send", lambda *a, **k: True)
+    r = _admin(world, "post", "/api/admin/publish", json={"draft_id": "p3", "by": KYLE})
+    assert r.status_code == 200 and r.json()["emailed"] == [DANA], r.text
+    rows = {x["proposal_id"]: x for x in _admin(world, "get", "/api/admin/proposal-status")
+            .json()["proposals"]}
+    assert rows["p3"]["sent"] is True
+
+
 def test_prune_keeps_what_the_cursor_has_not_passed_and_what_is_recent(world):
     for n in range(3):
         staff_events.record("p1", "customer_message", actor_kind="customer", actor_email=DANA,

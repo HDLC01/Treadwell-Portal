@@ -938,6 +938,7 @@ def list_proposal_status() -> list[dict[str, Any]]:
     return qall(
         "select p.proposal_id, p.project_name, p.proposal_status, p.approved_at, "
         "p.deposit_status, p.assigned_estimator, p.followup_paused_until, p.created_at, "
+        "p.followup_enrolled_at, "
         "coalesce(p.assigned_estimator, d.owner_email, p.published_by) as estimator_email, "
         "(pj.j ->> 'last_sent_at')::timestamptz as last_sent_at, "
         "(pj.j ->> 'scope_group') as scope_group, "
