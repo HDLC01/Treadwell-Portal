@@ -209,3 +209,21 @@ def test_first_send_does_not_supersede_anything(monkeypatch):
     automations.issue_deposit_invoice({"proposal_id": "p1", "token": "tok"}, "Westport", 3316.25,
                                       new_number=True)
     assert "superseded" not in flags
+
+
+# ── the staff-event outbox (#974) ────────────────────────────────────────────
+def test_the_automatic_invoice_is_a_system_row(monkeypatch, outbox):
+    _wire(monkeypatch)
+    automations.request_deposit({"proposal_id": "p1", "token": "tok"}, "Westport")
+    assert [(e["event_type"], e["actor_kind"], e["detail"]["how"], e["detail"]["invoice_no"])
+            for e in outbox] == [("deposit_invoice_issued", "system", "automatic", "TW-INV-01001")]
+
+
+def test_a_staff_resend_is_a_staff_row_naming_who(monkeypatch, outbox):
+    _wire(monkeypatch, deposit_invoice_no="TW-INV-01001")
+    automations.issue_deposit_invoice({"proposal_id": "p1", "token": "tok"}, "Westport", 100.0,
+                                      new_number=True, actor_kind="staff",
+                                      actor_email="kylene@wetreadwell.com")
+    (ev,) = outbox
+    assert ev["actor_kind"] == "staff" and ev["actor_email"] == "kylene@wetreadwell.com"
+    assert ev["detail"]["how"] == "resend" and ev["detail"]["invoice_no"] == "TW-INV-01002"

@@ -224,3 +224,30 @@ def test_the_estimator_is_still_recorded_when_the_send_fails(publish):
     state["send_ok"] = lambda to: False
     go(assigned_estimator="kyle@wetreadwell.com")
     assert calls["assigned"] == ["kyle@wetreadwell.com"]
+
+
+# ── the staff-event outbox (#974) ────────────────────────────────────────────
+# "Sent" reaches the tool's bell only when a customer email really went out. The old bell said
+# "sent" for any proposal row it had not seen before, a send that reached nobody included.
+def test_a_send_that_reached_somebody_is_one_sent_row_naming_the_sender(publish, outbox):
+    go, _, _ = publish
+    go()
+    assert [(e["event_type"], e["proposal_id"]) for e in outbox] == [("proposal_sent", "d-1")]
+    ev = outbox[0]
+    assert ev["actor_kind"] == "staff" and ev["actor_email"] == "sender@wetreadwell.com"
+    assert ev["detail"]["revision_no"] == 1 and ev["detail"]["reached"] == 1
+    assert ev["event_key"] == "sent:d-1:1"
+
+
+def test_a_send_that_reached_nobody_writes_no_sent_row(publish, outbox):
+    go, calls, state = publish
+    state["send_ok"] = lambda to: False
+    go()
+    assert calls["emails"], "the test proved nothing: no send was even attempted"
+    assert outbox == []
+
+
+def test_a_later_revision_is_a_revision_sent_row(publish, outbox):
+    go, _, _ = publish
+    go(revision_no=3)
+    assert [(e["event_type"], e["event_key"]) for e in outbox] == [("revision_sent", "sent:d-1:3")]

@@ -148,3 +148,18 @@ grant select, insert, update, delete on public.portal_document_opens to portal_a
 drop policy if exists portal_app_rw on public.portal_document_opens;
 create policy portal_app_rw on public.portal_document_opens
   for all to portal_app using (true) with check (true);
+
+-- 3g) The staff-event outbox and the held-email queue (2026-12-21, #974 on the proposal tool).
+--     RLS is enabled in schema.sql, so the POLICY is required, as for 3e. Without it every
+--     staff_events.record() on prod fails quietly (it never raises), the tool's bell hears nothing
+--     from the portal, and the queue #976 holds night-time emails in stays empty. Apply the
+--     schema.sql CREATEs (portal_staff_events, portal_held_emails) first. Both ids are identity
+--     columns, which need no sequence grant.
+grant select, insert, update, delete on public.portal_staff_events to portal_app;
+drop policy if exists portal_app_rw on public.portal_staff_events;
+create policy portal_app_rw on public.portal_staff_events
+  for all to portal_app using (true) with check (true);
+grant select, insert, update, delete on public.portal_held_emails to portal_app;
+drop policy if exists portal_app_rw on public.portal_held_emails;
+create policy portal_app_rw on public.portal_held_emails
+  for all to portal_app using (true) with check (true);

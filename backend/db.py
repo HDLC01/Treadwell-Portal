@@ -904,17 +904,51 @@ def unread_counts() -> dict[str, int]:
     Deliberately excludes 'deposit_submitted': nothing clears it (staff answer a
     deposit by marking it Received, not by typing a chat reply), so counting it
     would pin a badge on the card forever. It reaches staff via the bell feed
-    below and via deposit_status instead."""
-    rows = qall(
-        "select q.proposal_id as pid, count(*) as n "
-        "from public.portal_questions q "
-        "where q.author_kind='customer' and q.msg_type='text' "
-        "and q.id > coalesce((select max(s.id) from public.portal_questions s "
-        "  where s.proposal_id=q.proposal_id and s.author_kind='staff' and s.msg_type='text' "
-        "    and coalesce(s.meta->>'system_doc', '') <> 'true'), 0) "
-        "group by q.proposal_id"
+    below and via deposit_status instead.
+
+    AN OUT-OF-OFFICE NEVER COUNTS (#974): it is the Customer's mailbox, not the Customer, and
+    nobody owes it an answer. Same query as unanswered_by_proposal, so the board's badge and the
+    bell's "oldest unanswered question" can never disagree."""
+    return {pid: int(v["n"]) for pid, v in unanswered_by_proposal().items()}
+
+
+_UNANSWERED_SQL = (
+    "select q.proposal_id as pid, count(*) as n, min(q.created_at) as oldest "
+    "from public.portal_questions q "
+    "where q.author_kind='customer' and q.msg_type='text' "
+    "and coalesce(q.meta->>'auto_reply', '') <> 'true' "
+    "and q.id > coalesce((select max(s.id) from public.portal_questions s "
+    "  where s.proposal_id=q.proposal_id and s.author_kind='staff' and s.msg_type='text' "
+    "    and coalesce(s.meta->>'system_doc', '') <> 'true'), 0) "
+    "group by q.proposal_id"
+)
+
+
+def unanswered_by_proposal() -> dict[str, dict[str, Any]]:
+    """{proposal_id: {"n", "oldest"}}: the Customer's messages since the last staff reply, and
+    when the oldest of them was written (#974, the bell's overdue-question clock). The server's
+    signed-contract row is never an answer, and an out-of-office is never a question."""
+    return {r["pid"]: {"n": int(r["n"]), "oldest": r.get("oldest")} for r in qall(_UNANSWERED_SQL)}
+
+
+def list_proposal_status() -> list[dict[str, Any]]:
+    """The slim status read the proposal tool's bell asks every few minutes (#974), in place of
+    the whole board: one row per live (not deleted) proposal, with only what the bell's own checks
+    read. Optional columns go through to_jsonb for the reason list_all_portal_proposals gives."""
+    return qall(
+        "select p.proposal_id, p.project_name, p.proposal_status, p.approved_at, "
+        "p.deposit_status, p.assigned_estimator, p.followup_paused_until, p.created_at, "
+        "p.followup_enrolled_at, "
+        "coalesce(p.assigned_estimator, d.owner_email, p.published_by) as estimator_email, "
+        "(pj.j ->> 'last_sent_at')::timestamptz as last_sent_at, "
+        "(pj.j ->> 'scope_group') as scope_group, "
+        "(pj.j ->> 'scope_label') as scope_label "
+        "from public.portal_proposals p "
+        "cross join lateral (select to_jsonb(p) as j offset 0) pj "
+        "left join public.drafts d on d.id = p.proposal_id "
+        "where (pj.j ->> 'deleted_at') is null "
+        "order by p.created_at desc"
     )
-    return {r["pid"]: int(r["n"]) for r in rows}
 
 
 def list_recent_customer_messages(limit: int = 25) -> list[dict[str, Any]]:
