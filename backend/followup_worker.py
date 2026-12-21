@@ -49,6 +49,60 @@ _started = False
 # detail.engine on every row this worker reserves.
 ENGINE_MARK = "auto-2026-10-28"
 
+# ── the heartbeat and repeated failures (#977) ────────────────────────────────
+# Each enabled tick stamps a portal_settings row, and the tool's bell reads it back through
+# /api/admin/proposal-status: a worker switched on that has not ticked for 3 of its ticks is a
+# System alert there ("the portal's follow-up worker stopped"). No DDL: portal_settings is a
+# key/value table already.
+HEARTBEAT_ROW_ID = "followup_heartbeat"
+HEARTBEAT_BY = "followup-worker"
+# A customer follow-up email that fails this many ticks running (the reservation is released and
+# retried every tick) writes ONE "followup_email_failing" outbox row for the admin. Counted in this
+# process only: a restart starts the count again, which only delays the row.
+FAILING_AFTER = 3
+_FAILS: dict = {}
+_FAILS_LOCK = threading.Lock()
+
+
+def _stamp_heartbeat(now: datetime) -> None:
+    """Never raises: a heartbeat that cannot be written must not stop the follow-ups."""
+    try:
+        db.save_settings(HEARTBEAT_ROW_ID, {"at": now.isoformat(), "tick_seconds": _interval()},
+                         HEARTBEAT_BY)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("[followup] heartbeat not written (%s)", type(exc).__name__)
+
+
+def heartbeat() -> dict:
+    """{"enabled", "heartbeat_at", "tick_seconds"} for the tool's bell (#977). `heartbeat_at` is
+    None when the row cannot be read or was never written: the bell then raises nothing."""
+    at = None
+    try:
+        at = (db.get_settings(HEARTBEAT_ROW_ID) or {}).get("at")
+    except Exception as exc:  # noqa: BLE001
+        log.warning("[followup] heartbeat not read (%s)", type(exc).__name__)
+    return {"enabled": _enabled(), "heartbeat_at": at, "tick_seconds": _interval()}
+
+
+def _note_customer_send(pid: str, rule_key: str, ok: bool) -> None:
+    """Count a customer follow-up email's failures in a row; the FAILING_AFTER-th writes the
+    outbox row (once per proposal and step). A success clears the count. Never raises."""
+    key = (str(pid), str(rule_key))
+    with _FAILS_LOCK:
+        if ok:
+            _FAILS.pop(key, None)
+            return
+        n = _FAILS[key] = _FAILS.get(key, 0) + 1
+    if n == FAILING_AFTER:
+        staff_events.record(pid, "followup_email_failing", actor_kind="system",
+                            detail={"tries": n, "rule": str(rule_key)},
+                            key=f"followup_failing:{pid}:{rule_key}")
+
+
+def reset_failures_for_tests() -> None:
+    with _FAILS_LOCK:
+        _FAILS.clear()
+
 
 # Read from the environment on EVERY tick, not at import: flipping automation off in production is
 # an env change plus a restart, and the flag has to be believed immediately.
@@ -632,6 +686,7 @@ def _tick(now: datetime | None = None) -> None:
     if not _enabled():
         return
     now = now or datetime.now(timezone.utc)
+    _stamp_heartbeat(now)
     # One read per tick, so every proposal in this pass is judged by the same schedule.
     cfg = _settings()
     # Fail closed: without the activation moment every old proposal looks overdue at once.
@@ -733,6 +788,7 @@ def _act_on_dues(p: dict, pid: str, dues: list, cfg: dict, now: datetime) -> Non
             if rid is None:
                 continue        # already sent — a prior tick, or the twin container
             ok = _send_customer(p, due, templates)
+            _note_customer_send(pid, due.rule_key, bool(ok))
         else:
             rid = _reserve(pid, due)
             if rid is None:
@@ -765,6 +821,7 @@ def _process_group(gid: str, now: datetime, cfg: dict) -> None:
             if rid is None:
                 continue
             delivered = send_group_task_email(view, tpl)
+            _note_customer_send(home, due.rule_key, bool(delivered))
             if not delivered:
                 db.delete_followup(rid)
                 log.info("[followup] group %s %s not sent — reservation released",

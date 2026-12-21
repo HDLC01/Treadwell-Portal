@@ -1367,4 +1367,19 @@ def notify_team(subject: str, body_html: str, kind: str = "general",
         # WHICH colleague missed a notification — the batch used to report one verdict for all.
         log.warning("notify: %r reached %d of %d (missed: %s)", subject, len(delivered), len(to),
                     ", ".join(a for a in to if a not in delivered))
+        _record_team_miss(kind, proposal_id, len(to) - len(delivered))
     return delivered
+
+
+def _record_team_miss(kind: str, proposal_id: str | None, missed: int) -> None:
+    """The bell's "team email failed" (#977): a Normal item for the admin when a team email missed
+    some of the team. One row per step, proposal and hour, so a worker retrying every tick does not
+    write one each time. A send with no proposal writes an empty proposal id (a System card)."""
+    try:
+        import staff_events
+        hour = time.strftime("%Y-%m-%dT%H", time.gmtime())
+        staff_events.record(proposal_id or "", "team_email_failed", actor_kind="system",
+                            detail={"step": kind, "missed": int(missed)},
+                            key=f"team_email_failed:{kind}:{proposal_id or '-'}:{hour}")
+    except Exception as exc:  # noqa: BLE001 - the emails already went or did not; this is a line
+        log.warning("notify: the team-miss row was not written (%s)", type(exc).__name__)

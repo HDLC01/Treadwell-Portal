@@ -277,6 +277,29 @@ def test_ach_refused_when_bank_key_missing(client):
     assert client.calls["deposits"] == []
 
 
+def test_an_ach_refusal_tells_the_bell_who_tried_to_pay(client, outbox):
+    """#977: ACH refused is the bell's Urgent item for the admin and Billing, emailed even at night,
+    once per proposal and hour. The customer is the actor (their session), and no bank number
+    ever rides the row."""
+    client.monkeypatch.setattr(config, "PORTAL_BANK_KEY", "")
+    client.monkeypatch.setattr(client.main, "_session_email", lambda request: "payer@acme.com")
+    for _ in range(2):
+        client.post("/api/portal/tok/deposit",
+                    json={"method": "ach", "account_name": "Payer LLC",
+                          "routing_number": "021000021", "account_number": "000123456789",
+                          "account_type": "checking"})
+    assert [(e["event_type"], e["proposal_id"], e["actor_kind"], e["actor_email"])
+            for e in outbox] == [("ach_refused", "test-pid-0001", "customer", "payer@acme.com")] * 2
+    assert outbox[0]["event_key"] == outbox[1]["event_key"], "one row per hour in the table"
+    assert outbox[0]["detail"] == {"why": "no_key"}
+    assert "000123456789" not in str(outbox) and "021000021" not in str(outbox)
+
+
+def test_a_check_writes_no_ach_refusal(client, outbox):
+    client.post("/api/portal/tok/deposit", json={"method": "check"})
+    assert "ach_refused" not in [e["event_type"] for e in outbox]
+
+
 def test_ach_refused_when_bank_key_invalid(client):
     """Same refusal for a key that is SET but not a valid Fernet key (e.g. truncated by a bad
     deploy) -- key_configured() must catch this, not just an empty string."""

@@ -11,6 +11,8 @@ Skipped without it.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 import pytest
 
 import pg_fixture
@@ -243,6 +245,40 @@ def test_prune_keeps_what_the_cursor_has_not_passed_and_what_is_recent(world):
     assert r.json() == {"ok": True, "deleted": 2}
     left = [r["id"] for r in db.qall("select id from public.portal_staff_events order by id")]
     assert left == ids[2:], "the unread old row and the fresh row stay"
+
+
+# ── the failure rows (#977) ──────────────────────────────────────────────────
+def test_a_row_about_no_one_proposal_is_stored_and_read_back(world):
+    assert staff_events.record("", "team_email_failed", detail={"step": "approved", "missed": 2},
+                               key="team_email_failed:approved:-:2026-12-15T16") is True
+    (ev,) = _events(world)["events"]
+    assert ev["proposal_id"] == "" and ev["event_type"] == "team_email_failed"
+    assert ev["project_name"] is None and ev["detail"] == {"step": "approved", "missed": 2}
+
+
+def test_a_send_that_reached_nobody_is_a_delivery_failed_row(world, monkeypatch):
+    db.execute("insert into public.drafts (id, data) values ('p4', %s)",
+               (Jsonb(dict(_draft(), contact_email=DANA, contact_name="Dana")),))
+    monkeypatch.setattr(email_sender, "_send", lambda *a, **k: False)
+    r = _admin(world, "post", "/api/admin/publish", json={"draft_id": "p4", "by": KYLE})
+    assert r.status_code == 200, r.text
+    rows = [e for e in _events(world)["events"] if e["proposal_id"] == "p4"]
+    assert [e["event_type"] for e in rows] == ["delivery_failed"]
+    assert rows[0]["actor_email"] == KYLE and rows[0]["detail"]["to"] == DANA
+
+
+def test_the_follow_up_worker_heartbeat_round_trips_through_portal_settings(world, monkeypatch):
+    import followup_worker
+    monkeypatch.setenv("FOLLOWUP_AUTOMATION_ENABLED", "true")
+    monkeypatch.setenv("FOLLOWUP_TICK_SECONDS", "900")
+    status = _admin(world, "get", "/api/admin/proposal-status").json()
+    assert status["followup_worker"] == {"enabled": True, "heartbeat_at": None,
+                                         "tick_seconds": 900}, "never ticked: no heartbeat"
+    at = datetime(2026, 12, 15, 16, 0, tzinfo=timezone.utc)
+    followup_worker._stamp_heartbeat(at)
+    followup_worker._stamp_heartbeat(at)
+    status = _admin(world, "get", "/api/admin/proposal-status").json()
+    assert status["followup_worker"]["heartbeat_at"] == at.isoformat()
 
 
 def test_the_outbox_routes_need_the_service_token(world):

@@ -412,3 +412,102 @@ def test_an_out_of_office_and_an_unverified_sender_write_nothing(env, outbox):
     post(env, [f"{TOKEN}@{PRIMARY}"], CUSTOMER, subject="Automatic reply: away")
     post(env, [f"{TOKEN}@{PRIMARY}"], "stranger@elsewhere.com")
     assert outbox == []
+
+
+# ── bounces, spam complaints and lost emails (#977) ──────────────────────────
+# Resend's bounce and complaint events reach the same webhook once they are switched on in its
+# dashboard. Both environments get every event of the account, so only an address on a proposal in
+# THIS database writes a row.
+def event(env, kind, to, **data):
+    return env["client"].post("/api/inbound/resend", json={
+        "type": kind, "data": dict({"email_id": "em_out_7", "to": to,
+                                    "from": f"proposals@{PRIMARY}"}, **data)})
+
+
+@pytest.fixture
+def on_a_proposal(monkeypatch):
+    import main
+    monkeypatch.setattr(main.db, "list_proposals_by_email",
+                        lambda e: [dict(PROPOSAL), dict(PROPOSAL, proposal_id="pid-older")]
+                        if e == CUSTOMER else [])
+
+
+def test_a_bounce_is_a_row_on_the_newest_proposal_of_that_address(env, outbox, on_a_proposal):
+    r = event(env, "email.bounced", [CUSTOMER],
+              bounce={"type": "Permanent", "subType": "General", "message": "Mailbox does not exist"})
+    assert r.status_code == 200 and r.json() == {"ok": True, "recorded": 1}
+    assert [(e["event_type"], e["proposal_id"], e["actor_kind"]) for e in outbox] == [
+        ("email_bounced", PID, "system")]
+    assert outbox[0]["detail"] == {"to": CUSTOMER, "reason": "Mailbox does not exist"}
+    assert outbox[0]["event_key"] == f"email_bounced:em_out_7:{CUSTOMER}"
+    assert env["messages"] == [] and env["sends"] == [], "a bounce files and forwards nothing"
+
+
+def test_a_spam_complaint_is_a_row_too(env, outbox, on_a_proposal):
+    event(env, "email.complained", [f"Dana <{CUSTOMER}>"])
+    assert [(e["event_type"], e["detail"]) for e in outbox] == [
+        ("email_complained", {"to": CUSTOMER})]
+
+
+def test_a_bounce_from_the_other_environment_or_a_staff_address_writes_nothing(
+        env, outbox, monkeypatch):
+    """A staff address can be on a proposal (a notify recipient), and a team email to it bouncing is
+    not a customer's delivery failing."""
+    import main
+    monkeypatch.setattr(main.db, "list_proposals_by_email",
+                        lambda e: [dict(PROPOSAL)] if e in (CUSTOMER, STAFF) else [])
+    r = event(env, "email.bounced", ["nobody@elsewhere.com", STAFF], bounce={"message": "x"})
+    assert r.json() == {"ok": True, "recorded": 0}
+    assert outbox == []
+
+
+def test_other_delivery_events_are_still_ignored(env, outbox, on_a_proposal):
+    r = event(env, "email.delivered", [CUSTOMER])
+    assert r.json() == {"ok": True, "ignored": "event_type"}
+    assert outbox == []
+
+
+def test_a_matched_email_that_cannot_be_fetched_is_an_inbound_lost_row(env, outbox, monkeypatch):
+    import main
+
+    def down(url, headers=None, timeout=None):
+        raise RuntimeError("resend is down")
+    monkeypatch.setattr(main.httpx, "get", down)
+    r = post(env, [f"{TOKEN}@{PRIMARY}"], CUSTOMER)
+    assert r.status_code == 500, "Svix must still retry"
+    r = post(env, [f"{TOKEN}@{PRIMARY}"], CUSTOMER)
+    assert [(e["event_type"], e["proposal_id"], e["event_key"]) for e in outbox] == [
+        ("inbound_lost", PID, "inbound_lost:em_test_1")] * 2, "keyed: the table keeps one"
+    assert outbox[0]["detail"] == {"from": CUSTOMER, "stage": "fetch"}
+
+
+def test_an_unmatched_email_that_cannot_be_fetched_is_a_system_row(env, outbox, monkeypatch):
+    import main
+
+    def down(url, headers=None, timeout=None):
+        raise RuntimeError("resend is down")
+    monkeypatch.setattr(main.httpx, "get", down)
+    post(env, [f"proposals@{PRIMARY}"], CUSTOMER)
+    assert [(e["event_type"], e["proposal_id"]) for e in outbox] == [("inbound_lost", "")]
+
+
+def test_only_the_environment_that_owns_untokened_mail_notes_it(env, outbox, monkeypatch):
+    import main
+
+    def down(url, headers=None, timeout=None):
+        raise RuntimeError("resend is down")
+    monkeypatch.setattr(main.httpx, "get", down)
+    monkeypatch.setattr(config, "INBOUND_SENDER_FALLBACK", False)
+    post(env, [f"proposals@{PRIMARY}"], CUSTOMER)
+    assert outbox == []
+
+
+def test_a_customer_email_that_cannot_be_filed_is_an_inbound_lost_row(env, outbox, monkeypatch):
+    import main
+
+    def refuse(*a, **k):
+        raise RuntimeError("database down")
+    monkeypatch.setattr(main.db, "add_message", refuse)
+    with pytest.raises(RuntimeError):
+        post(env, [f"{TOKEN}@{PRIMARY}"], CUSTOMER)
+    assert [(e["event_type"], e["detail"]["stage"]) for e in outbox] == [("inbound_lost", "file")]
