@@ -443,6 +443,26 @@ def test_a_bounce_is_a_row_on_the_newest_proposal_of_that_address(env, outbox, o
     assert env["messages"] == [] and env["sends"] == [], "a bounce files and forwards nothing"
 
 
+def test_a_bounce_names_who_sent_the_proposal(env, outbox, monkeypatch):
+    """The bell rings the sender and the estimator; the sender rides the detail, the actor stays
+    the system."""
+    import main
+    monkeypatch.setattr(main.db, "list_proposals_by_email",
+                        lambda e: [dict(PROPOSAL, published_by="RJ@wetreadwell.com")])
+    event(env, "email.bounced", [CUSTOMER], bounce={"message": "Mailbox full"})
+    assert [(e["actor_kind"], e["detail"]) for e in outbox] == [
+        ("system", {"to": CUSTOMER, "reason": "Mailbox full", "sender": "rj@wetreadwell.com"})]
+
+
+def test_a_bounce_without_an_email_id_is_keyed_on_the_webhook_delivery(env, outbox, on_a_proposal):
+    """Svix repeats the same svix-id when it redelivers, so the outbox writes one row."""
+    for _ in range(2):
+        env["client"].post("/api/inbound/resend", headers={"svix-id": "msg_2abc"},
+                           json={"type": "email.bounced", "data": {"to": [CUSTOMER]}})
+    keys = [e["event_key"] for e in outbox]
+    assert keys == [f"email_bounced:svix-msg_2abc:{CUSTOMER}"] * 2, "one key: the table keeps one"
+
+
 def test_a_spam_complaint_is_a_row_too(env, outbox, on_a_proposal):
     event(env, "email.complained", [f"Dana <{CUSTOMER}>"])
     assert [(e["event_type"], e["detail"]) for e in outbox] == [

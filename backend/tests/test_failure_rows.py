@@ -185,6 +185,25 @@ def test_a_success_in_between_starts_the_count_again(dues, outbox):
     assert outbox == []
 
 
+def test_a_scope_group_follow_up_failing_three_ticks_running_is_one_row_on_its_home(
+        monkeypatch, outbox):
+    followup_worker.reset_failures_for_tests()
+    due = followup_rules.Due(rule_key="cycle1:sent:1", audience="customer", template="sent")
+    view = {"proposal_id": "p-home", "scopes": []}
+    monkeypatch.setattr(followup_worker, "group_state_for", lambda gid, now: (view, "", []))
+    monkeypatch.setattr(followup_worker.rules, "due_now", lambda v, now, cfg: [due])
+    monkeypatch.setattr(followup_worker, "_reserve", lambda pid, due, extra=None: 1)
+    monkeypatch.setattr(followup_worker.db, "delete_followup", lambda rid: None)
+    monkeypatch.setattr(followup_worker, "send_group_task_email", lambda v, tpl: {})
+    now = datetime(2026, 12, 15, 16, 0, tzinfo=timezone.utc)
+    for _ in range(2):
+        followup_worker._process_group("g-1", now, {})
+    assert outbox == []
+    followup_worker._process_group("g-1", now, {})
+    assert types(outbox) == [("followup_email_failing", "p-home")]
+    followup_worker.reset_failures_for_tests()
+
+
 # ── the follow-up worker's heartbeat ─────────────────────────────────────────
 def test_each_enabled_tick_stamps_the_heartbeat(monkeypatch):
     saved = []

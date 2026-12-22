@@ -295,6 +295,22 @@ def test_an_ach_refusal_tells_the_bell_who_tried_to_pay(client, outbox):
     assert "000123456789" not in str(outbox) and "021000021" not in str(outbox)
 
 
+def test_an_ach_refused_because_encryption_failed_is_a_row_too(client, outbox):
+    """The key vanished between the startup check and the encrypt: refused, never stored in the
+    clear, and the bell is told why."""
+    def broken(value):
+        raise bank_crypto.BankKeyError("key unusable")
+    client.monkeypatch.setattr(client.main.bank_crypto, "encrypt", broken)
+    r = client.post("/api/portal/tok/deposit",
+                    json={"method": "ach", "account_name": "Payer LLC",
+                          "routing_number": "021000021", "account_number": "000123456789",
+                          "account_type": "checking"})
+    assert r.status_code == 503 and client.calls["deposits"] == []
+    assert [(e["event_type"], e["detail"]) for e in outbox] == [
+        ("ach_refused", {"why": "encrypt_failed"})]
+    assert "000123456789" not in str(outbox) and "021000021" not in str(outbox)
+
+
 def test_a_check_writes_no_ach_refusal(client, outbox):
     client.post("/api/portal/tok/deposit", json={"method": "check"})
     assert "ach_refused" not in [e["event_type"] for e in outbox]

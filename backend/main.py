@@ -3767,17 +3767,21 @@ def _inbound_forward(to: list[str], subject_line: str, heading: str, banner: str
 _BOUNCE_TYPES = {"email.bounced": "email_bounced", "email.complained": "email_complained"}
 
 
-def _record_bounce(event: dict) -> dict:
+def _record_bounce(event: dict, delivery_id: str = "") -> dict:
     """A customer email that bounced, or that the customer marked as spam (#977): the bell's Urgent
-    "delivery failed" for the estimator of the proposal the address is on.
+    "delivery failed" for the sender and the estimator of the proposal the address is on. The
+    sender is who sent that proposal (`published_by`), carried as `sender` in the detail: the row's
+    actor stays the system, so the bell's line never reads as if the sender bounced.
 
     BOTH ENVIRONMENTS' WEBHOOKS GET EVERY EVENT of the Resend account, so a row is written only when
     the address is on a proposal in THIS database (the newest one, deleted ones never). A staff
-    address (a team email bounced) or one on no proposal is ignored. Keyed on the email and the
-    address, so a redelivery is a no-op. Never raises."""
+    address (a team email bounced) or one on no proposal is ignored. Keyed on the email (else on the
+    webhook delivery's svix-id, which a redelivery repeats) and the address, so a redelivery is a
+    no-op. Never raises."""
     kind = _BOUNCE_TYPES[event.get("type")]
     data = event.get("data") if isinstance(event.get("data"), dict) else {}
     email_id = str(data.get("email_id") or "").strip()
+    which = email_id or (("svix-" + _cap(delivery_id.strip(), 100)) if delivery_id.strip() else "")
     to = data.get("to")
     to = to if isinstance(to, list) else ([to] if to else [])
     bounce = data.get("bounce") if isinstance(data.get("bounce"), dict) else {}
@@ -3804,8 +3808,11 @@ def _record_bounce(event: dict) -> dict:
         detail = {"to": addr}
         if kind == "email_bounced" and reason:
             detail["reason"] = reason
+        sender = str(matches[0].get("published_by") or "").strip().lower()
+        if sender:
+            detail["sender"] = sender
         if staff_events.record(matches[0]["proposal_id"], kind, actor_kind="system", detail=detail,
-                               key=f"{kind}:{email_id}:{addr}" if email_id else None):
+                               key=f"{kind}:{which}:{addr}" if which else None):
             written += 1
     return {"ok": True, "recorded": written}
 
@@ -3842,7 +3849,7 @@ async def api_inbound_resend(request: Request):
     except ValueError:
         return _json({"ok": False, "error": "bad_json"}, 400)
     if event.get("type") in _BOUNCE_TYPES:
-        return _json(_record_bounce(event))
+        return _json(_record_bounce(event, request.headers.get("svix-id") or ""))
     if event.get("type") != "email.received":
         return _json({"ok": True, "ignored": "event_type"})
 
