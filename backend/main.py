@@ -2977,6 +2977,15 @@ def _notify_staff_status(p: dict, subject: str, body_html: str) -> list[str]:
     return emailed or []
 
 
+def _record_ach_refused(proposal_id: str, request: Request, why: str) -> None:
+    """The bell's Urgent "ACH refused" (#977), for the admin and Billing, emailed even at night: the
+    Customer tried to pay and was told to send a check. One row per proposal and hour."""
+    hour = _now_utc().strftime("%Y-%m-%dT%H")
+    staff_events.record(proposal_id, "ach_refused", actor_kind="customer",
+                        actor_email=_session_email(request), detail={"why": why},
+                        key=f"ach_refused:{proposal_id}:{hour}")
+
+
 @app.post("/api/portal/{token}/deposit")
 async def api_deposit(token: str, request: Request) -> JSONResponse:
     p = _require(request, token)
@@ -3006,6 +3015,7 @@ async def api_deposit(token: str, request: Request) -> JSONResponse:
         # var dropped by a bad deploy — and every request must re-verify, not trust boot.
         if not bank_crypto.key_configured():
             log.warning("ACH deposit refused for %s: PORTAL_BANK_KEY missing/invalid", p["proposal_id"])
+            _record_ach_refused(p["proposal_id"], request, "no_key")
             return _json({
                 "ok": False,
                 "error": "Bank transfer isn't available right now — please pay by check instead, "
@@ -3036,6 +3046,7 @@ async def api_deposit(token: str, request: Request) -> JSONResponse:
             # startup-guarded branch above, and say why in the log without repeating the key.
             log.warning("ACH deposit refused for %s: encrypt failed, %s: %s",
                         p["proposal_id"], type(exc).__name__, exc)
+            _record_ach_refused(p["proposal_id"], request, "encrypt_failed")
             return _json({
                 "ok": False,
                 "error": "Bank transfer isn't available right now — please pay by check instead, "
@@ -3344,10 +3355,13 @@ def _store_signed_contract(proposal_id: str, approval_id, certificate: dict,
     except Exception as exc:  # noqa: BLE001 -- an unexpected shape must not cost the approval
         err = "%s: %s" % (type(exc).__name__, exc)
         log.error("signed contract build raised for %s: %s", proposal_id, err)
+    if not pdf:
+        _record_contract_failed(proposal_id, approval_id, "not_built")
     if not approval_id:
         # Nothing to hang it off. On a real database this means the approval insert did not
         # happen, which is worth an error line of its own rather than a silent skip.
         log.error("no approval id for %s -- the signed contract cannot be stored", proposal_id)
+        _record_contract_failed(proposal_id, approval_id, "not_saved")
         return pdf, err
     try:
         db.upsert_signed_contract(approval_id, proposal_id, pdf=pdf,
@@ -3356,7 +3370,17 @@ def _store_signed_contract(proposal_id: str, approval_id, certificate: dict,
     except Exception as exc:  # noqa: BLE001
         log.error("could not store the signed contract for %s: %s: %s",
                   proposal_id, type(exc).__name__, exc)
+        _record_contract_failed(proposal_id, approval_id, "not_saved")
     return pdf, err
+
+
+def _record_contract_failed(proposal_id: str, approval_id, step: str) -> None:
+    """The bell's Urgent "signed contract not built / not saved" (#977), for the admin and the
+    estimator, emailed even at night. Once per approval and step: a download that rebuilds and
+    fails again is the same failure."""
+    staff_events.record(proposal_id, "contract_failed", actor_kind="system",
+                        detail={"step": step},
+                        key=f"contract_failed:{proposal_id}:{approval_id or 'none'}:{step}")
 
 
 def _contract_email_parts(project_name: Optional[str], pdf: Optional[bytes],
@@ -3738,6 +3762,70 @@ def _inbound_forward(to: list[str], subject_line: str, heading: str, banner: str
         return []
 
 
+# Resend's delivery events the webhook turns into outbox rows (#977). Switched on in the Resend
+# dashboard (the webhook's events), by hand: until then only email.received arrives.
+_BOUNCE_TYPES = {"email.bounced": "email_bounced", "email.complained": "email_complained"}
+
+
+def _record_bounce(event: dict, delivery_id: str = "") -> dict:
+    """A customer email that bounced, or that the customer marked as spam (#977): the bell's Urgent
+    "delivery failed" for the sender and the estimator of the proposal the address is on. The
+    sender is who sent that proposal (`published_by`), carried as `sender` in the detail: the row's
+    actor stays the system, so the bell's line never reads as if the sender bounced.
+
+    BOTH ENVIRONMENTS' WEBHOOKS GET EVERY EVENT of the Resend account, so a row is written only when
+    the address is on a proposal in THIS database (the newest one, deleted ones never). A staff
+    address (a team email bounced) or one on no proposal is ignored. Keyed on the email (else on the
+    webhook delivery's svix-id, which a redelivery repeats) and the address, so a redelivery is a
+    no-op. Never raises."""
+    kind = _BOUNCE_TYPES[event.get("type")]
+    data = event.get("data") if isinstance(event.get("data"), dict) else {}
+    email_id = str(data.get("email_id") or "").strip()
+    which = email_id or (("svix-" + _cap(delivery_id.strip(), 100)) if delivery_id.strip() else "")
+    to = data.get("to")
+    to = to if isinstance(to, list) else ([to] if to else [])
+    bounce = data.get("bounce") if isinstance(data.get("bounce"), dict) else {}
+    reason = _cap(str(bounce.get("message") or bounce.get("subType") or bounce.get("type") or ""),
+                  200)
+    try:
+        staff = set(email_sender.staff_emails())
+    except Exception as exc:  # noqa: BLE001 - unknown staff: skip nobody, the match still gates
+        log.warning("bounce: staff list unreadable (%s)", type(exc).__name__)
+        staff = set()
+    written = 0
+    for raw in to[:20]:
+        addr = (parseaddr(str(raw or ""))[1] or "").strip().lower()
+        if not addr or addr in staff or inbound.is_own_address(
+                addr, config.EMAIL_FROM, config.RESEND_INBOUND_DOMAINS):
+            continue
+        try:
+            matches = db.list_proposals_by_email(addr)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("bounce: proposal lookup failed (%s)", type(exc).__name__)
+            continue
+        if not matches:
+            continue
+        detail = {"to": addr}
+        if kind == "email_bounced" and reason:
+            detail["reason"] = reason
+        sender = str(matches[0].get("published_by") or "").strip().lower()
+        if sender:
+            detail["sender"] = sender
+        if staff_events.record(matches[0]["proposal_id"], kind, actor_kind="system", detail=detail,
+                               key=f"{kind}:{which}:{addr}" if which else None):
+            written += 1
+    return {"ok": True, "recorded": written}
+
+
+def _inbound_lost(pid: str, email_id: str, from_email: str, stage: str) -> None:
+    """A Customer's email this portal could not read or file (#977): a Normal item for the admin.
+    Keyed on the email, so Svix retrying the same failure writes one row. A later retry that works
+    files the email as usual; the row stays, as a note that it was late."""
+    staff_events.record(pid, "inbound_lost", actor_kind="system",
+                        detail={"from": from_email or None, "stage": stage},
+                        key=f"inbound_lost:{email_id}")
+
+
 @app.post("/api/inbound/resend")
 async def api_inbound_resend(request: Request):
     """Resend `email.received` webhook. Auth = svix signature (no session/token).
@@ -3760,6 +3848,8 @@ async def api_inbound_resend(request: Request):
         event = json.loads(raw)
     except ValueError:
         return _json({"ok": False, "error": "bad_json"}, 400)
+    if event.get("type") in _BOUNCE_TYPES:
+        return _json(_record_bounce(event, request.headers.get("svix-id") or ""))
     if event.get("type") != "email.received":
         return _json({"ok": True, "ignored": "event_type"})
 
@@ -3801,6 +3891,9 @@ async def api_inbound_resend(request: Request):
         # so a Svix retry repeating it is harmless.
         fetched = _inbound_body(email_id, data)
         if fetched is None:
+            if config.INBOUND_SENDER_FALLBACK and \
+                    inbound.addressed_to_domain(rcpts, config.RESEND_INBOUND_DOMAIN):
+                _inbound_lost("", email_id, from_email, "fetch")
             return _json({"ok": False, "error": "fetch_failed"}, 500)
         body_txt, full = fetched
         headers = full.get("headers")
@@ -3898,6 +3991,7 @@ async def api_inbound_resend(request: Request):
     if fetched is None:
         fetched = _inbound_body(email_id, data)
         if fetched is None:
+            _inbound_lost(pid, email_id, from_email, "fetch")
             return _json({"ok": False, "error": "fetch_failed"}, 500)
     body_txt, full = fetched
     auto = inbound.is_auto_reply(subject, full.get("headers"))
@@ -3973,7 +4067,11 @@ async def api_inbound_resend(request: Request):
     verified = bool(from_email) and sender_ok and (from_email in authorized or matched_by == "sender")
 
     if verified:
-        db.add_message(pid, "customer", from_email, body_txt, msg_type="text", meta=meta)
+        try:
+            db.add_message(pid, "customer", from_email, body_txt, msg_type="text", meta=meta)
+        except Exception:
+            _inbound_lost(pid, email_id, from_email, "file")
+            raise
     else:
         # Never let an unverified From speak as the customer in the thread —
         # staff still see it via the forward below.
@@ -4256,6 +4354,27 @@ def _record_sent(proposal_id: str, rev_no: Optional[int], by: Optional[str], rea
         actor_kind="staff", actor_email=by if by and "@" in str(by) else None,
         detail={"revision_no": rev, "reached": int(reached), "by": by},
         emailed=staff_emailed or (), key=f"sent:{proposal_id}:{rev}")
+
+
+def _record_delivery_failed(proposal_id: str, rev_no: Optional[int], by: Optional[str],
+                            attempted: list, emailed: list, staff_emailed: Any = (),
+                            scope_group: Optional[str] = None) -> None:
+    """The outbox row for a send that reached fewer contacts than it was sent to (#977): how many
+    it reached and missed, and the address when only one was missed. Nothing when every address got
+    it. Not keyed: pressing Send again and failing again is a new failure."""
+    failed = [e for e in attempted if e not in emailed]
+    if not failed:
+        return
+    rev = int(rev_no) if rev_no else 1
+    detail = {"revision_no": rev, "reached": len(emailed), "failed": len(failed), "by": by}
+    if len(failed) == 1:
+        detail["to"] = failed[0]
+    if scope_group:
+        detail["scope_group"] = scope_group
+    staff_events.record(
+        proposal_id, "delivery_failed", actor_kind="staff" if by else "system",
+        actor_email=by if by and "@" in str(by) else None, detail=detail,
+        emailed=staff_emailed or ())
 
 
 def _record_approval_cleared(proposal_id: str, rev_no: int, existing: dict,
@@ -4676,6 +4795,10 @@ async def admin_publish(request: Request) -> JSONResponse:
     # the revision, so re-sending the same revision to one more address is not a second "sent".
     if not scope_group and emailed:
         _record_sent(draft_id, rev_no, by, len(emailed), staff_emailed)
+    # And a send that missed somebody is the bell's Urgent "delivery failed" (#977), for whoever
+    # pressed Send and the estimator: the confirmation email above is easy to miss.
+    if not scope_group:
+        _record_delivery_failed(draft_id, rev_no, by, send_list, emailed, staff_emailed)
 
     return _json({"ok": True, "token": token, "url": link, "customer_email": primary,
                   "recipients": send_list, "emailed": emailed,
@@ -5131,9 +5254,11 @@ def _retry_scope_group_send(group_id, live, by_pid, project, lead, by, note, gro
 def _confirm_scope_group_send(lead: dict, project: str, by: Optional[str], per: dict,
                               emailed: list, what_html: str, group_id: str) -> list[str]:
     """ONE staff confirmation for a combined send. Same rules as a publish's: names nobody when it
-    worked, names every address that bounced when it did not. Answers who it reached."""
+    worked, names every address that bounced when it did not. Answers who it reached. A send that
+    missed somebody is also the bell's "delivery failed" on the lead proposal (#977)."""
+    failed = [e for e in per if e not in emailed]
+    staff_emailed: list = []
     try:
-        failed = [e for e in per if e not in emailed]
         if not emailed:
             heading = f"Proposals did NOT send — {project}"
         elif failed:
@@ -5148,7 +5273,7 @@ def _confirm_scope_group_send(lead: dict, project: str, by: Optional[str], per: 
                          + ", ".join(html.escape(e) for e in failed) + ".</strong> "
                          + ("They have" if len(failed) > 1 else "That customer has")
                          + " not received these proposals — send them again.</p>")
-        return email_sender.notify_team(
+        staff_emailed = email_sender.notify_team(
             heading, "".join(parts), kind="sent",
             reply_link=_staff_link(lead["proposal_id"]), proposal_id=lead["proposal_id"],
             reply_to=email_sender.proposal_reply_to(lead["token"]), token=lead["token"],
@@ -5156,7 +5281,10 @@ def _confirm_scope_group_send(lead: dict, project: str, by: Optional[str], per: 
         ) or []
     except Exception as exc:  # noqa: BLE001 — the emails are out; the confirmation is secondary
         log.warning("scope group %s: send confirmation failed: %s", group_id, exc)
-        return []
+    if failed:
+        _record_delivery_failed(lead["proposal_id"], lead.get("current_revision_no"), by,
+                                list(per), emailed, staff_emailed, scope_group=group_id)
+    return staff_emailed
 
 
 def _record_scope_sent(r: dict, kind: Optional[str], by: Optional[str], reached: int,
@@ -5405,7 +5533,9 @@ def admin_proposal_status(request: Request) -> JSONResponse:
             "unanswered": (None if waiting is None
                            else int((waiting.get(pid) or {}).get("n") or 0)),
         })
-    return _json({"ok": True, "proposals": out})
+    # The follow-up worker's heartbeat (#977): the tool's bell raises "the portal's follow-up
+    # worker stopped" when it is switched on and has not ticked for 3 of its ticks.
+    return _json({"ok": True, "proposals": out, "followup_worker": followup_worker.heartbeat()})
 
 
 @app.get("/api/admin/pipeline")
@@ -7392,9 +7522,19 @@ async def admin_reply(proposal_id: str, request: Request) -> JSONResponse:
     # request, and it was left as it was. Hanz: "When I attach an image and resend in the customer
     # portal, the image or files does not appear in the email".
     files = _mail_files(proposal_id, atts)
-    for e in (db.get_recipients(proposal_id) or [p["customer_email"]]):
-        email_sender.send_reply_notification(e, link, project, reply_to=rt, message=text,
-                                             token=p["token"], attachments=files or None)
+    to = [e for e in (db.get_recipients(proposal_id) or [p["customer_email"]]) if e]
+    reached = [e for e in to
+               if email_sender.send_reply_notification(e, link, project, reply_to=rt,
+                                                       message=text, token=p["token"],
+                                                       attachments=files or None)]
+    # The reply is in the thread either way; an email that missed a contact is the bell's Urgent
+    # "reply email failed" for whoever wrote it (#977).
+    if len(reached) < len(to):
+        by = _cap(body.get("by"), 120)
+        staff_events.record(proposal_id, "reply_email_failed", actor_kind="staff",
+                            actor_email=by if by and "@" in by else None,
+                            detail={"failed": len(to) - len(reached), "reached": len(reached),
+                                    "by": by or None})
     return _json({"ok": True})
 
 

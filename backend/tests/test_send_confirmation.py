@@ -244,7 +244,44 @@ def test_a_send_that_reached_nobody_writes_no_sent_row(publish, outbox):
     state["send_ok"] = lambda to: False
     go()
     assert calls["emails"], "the test proved nothing: no send was even attempted"
-    assert outbox == []
+    assert "proposal_sent" not in [e["event_type"] for e in outbox]
+
+
+# ── a send that missed somebody (#977) ───────────────────────────────────────
+# The bell's Urgent "delivery failed", for whoever pressed Send and the estimator: the confirmation
+# email is easy to miss, and a failed send must never read as "sent".
+def test_a_send_that_reached_nobody_is_a_delivery_failed_row(publish, outbox):
+    go, _, state = publish
+    state["send_ok"] = lambda to: False
+    go()
+    assert [(e["event_type"], e["proposal_id"]) for e in outbox] == [("delivery_failed", "d-1")]
+    ev = outbox[0]
+    assert ev["actor_kind"] == "staff" and ev["actor_email"] == "sender@wetreadwell.com"
+    assert ev["detail"] == {"revision_no": 1, "reached": 0, "failed": 1,
+                            "by": "sender@wetreadwell.com", "to": "cust@acme.com"}
+    assert ev["event_key"] is None, "pressing Send again and failing again is a new failure"
+
+
+def test_a_partial_failure_is_a_sent_row_and_a_delivery_failed_row(publish, outbox):
+    go, _, state = publish
+    state["send_ok"] = lambda to: to != "second@acme.com"
+    go(emails=["second@acme.com"])
+    assert [e["event_type"] for e in outbox] == ["proposal_sent", "delivery_failed"]
+    assert outbox[1]["detail"]["reached"] == 1 and outbox[1]["detail"]["failed"] == 1
+    assert outbox[1]["detail"]["to"] == "second@acme.com"
+
+
+def test_two_missed_addresses_name_neither(publish, outbox):
+    go, _, state = publish
+    state["send_ok"] = lambda to: False
+    go(emails=["second@acme.com"])
+    assert outbox[-1]["detail"]["failed"] == 2 and "to" not in outbox[-1]["detail"]
+
+
+def test_a_send_that_reached_everybody_writes_no_failure(publish, outbox):
+    go, _, _ = publish
+    go()
+    assert "delivery_failed" not in [e["event_type"] for e in outbox]
 
 
 def test_a_later_revision_is_a_revision_sent_row(publish, outbox):

@@ -281,10 +281,13 @@ def test_the_combined_send_writes_one_sent_row_per_scope_it_reached(group, outbo
     go, _, state = group
     state["send_ok"] = lambda to: False
     go(by="rj@wetreadwell.com")
-    assert outbox == [], "a combined send that reached nobody wrote a sent row"
+    # #977: it is one "delivery failed" on the lead instead, never a sent row.
+    assert [e["event_type"] for e in outbox] == ["delivery_failed"], \
+        "a combined send that reached nobody wrote a sent row"
     state["send_ok"] = lambda to: True
     go(by="rj@wetreadwell.com")
-    assert sorted((e["proposal_id"], e["event_type"]) for e in outbox) == [
+    sent = [e for e in outbox if e["event_type"] != "delivery_failed"]
+    assert sorted((e["proposal_id"], e["event_type"]) for e in sent) == [
         ("d-break", "proposal_sent"), ("d-lab1", "proposal_sent"), ("d-lab2", "proposal_sent")]
     assert all(e["actor_kind"] == "staff" and e["actor_email"] == "rj@wetreadwell.com"
                and e["detail"]["scope_group"] == GID for e in outbox)
