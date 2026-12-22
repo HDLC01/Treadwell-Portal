@@ -871,3 +871,21 @@ def test_the_chat_line_tells_proposals_apart_by_id_not_by_label(world):
     assert lines["a"].endswith("together with Lab 1.") and lines["c"].endswith(
         "together with Lab 1."), lines
     assert "together with ." not in " ".join(lines.values())
+
+
+# ── the staff-event outbox (#974) ────────────────────────────────────────────
+def test_a_combined_approval_is_one_approved_row_per_proposal_carrying_the_batch(world, outbox):
+    """The tool folds the rows of one batch into one card per person, the way the staff email is
+    one email per person. Each proposal's automatic invoice is its own row, issued by the system."""
+    _open(world, "a")
+    _open(world, "b")
+    assert _commit(world, {"a": ["Lab 1"], "b": ["Lab 2"]}).status_code == 200
+    approved = [e for e in outbox if e["event_type"] == "proposal_approved"]
+    assert [e["proposal_id"] for e in approved] == ["a", "b"]
+    assert {e["detail"]["batch_id"] for e in approved} == {"batch-0000-0001"}
+    assert all(e["detail"]["batch_count"] == 2 and e["actor_kind"] == "customer"
+               for e in approved)
+    invoices = [e for e in outbox if e["event_type"] == "deposit_invoice_issued"]
+    assert sorted(e["proposal_id"] for e in invoices) == ["a", "b"]
+    assert all(e["actor_kind"] == "system" and e["detail"]["how"] == "automatic"
+               for e in invoices)

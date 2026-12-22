@@ -378,3 +378,17 @@ def test_add_deposit_inserts_routing_masked(monkeypatch):
     sql = " ".join(seen["sql"].split())
     assert "routing_masked" in sql
     assert "••••0021" in seen["params"]
+
+
+# ── the staff-event outbox (#974) ────────────────────────────────────────────
+def test_deposit_details_reach_the_outbox_as_the_method_and_nothing_else(client, outbox):
+    r = client.post("/api/portal/tok/deposit",
+                    json={"method": "ach", "account_name": "Payer LLC",
+                          "routing_number": "021000021", "account_number": "000123456789",
+                          "account_type": "checking"})
+    assert r.status_code == 200
+    assert [(e["event_type"], e["detail"]) for e in outbox] == [
+        ("deposit_details", {"method": "ach"})]
+    flat = repr(outbox)
+    for secret in ("021000021", "000123456789", "6789", "Payer LLC"):
+        assert secret not in flat, "a bank detail reached the outbox"
