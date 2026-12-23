@@ -178,6 +178,11 @@ def request_deposit(proposal_row: dict, project_name: str,
         return issue_deposit_invoice(fresh, project_name, float(amount), send_email=send_email)
     except Exception as exc:  # noqa: BLE001
         log.error("[deposit] auto-invoice on approval failed for %s: %s", pid, exc)
+        # The bell's Urgent "deposit invoice failed" for Billing and the estimator (#977): the
+        # approval stands, but nobody has been asked for the deposit.
+        import staff_events
+        staff_events.record(pid, "deposit_invoice_failed", actor_kind="system",
+                            detail={"error": type(exc).__name__})
     return None
 
 

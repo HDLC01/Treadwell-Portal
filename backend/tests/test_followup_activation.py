@@ -183,7 +183,10 @@ class Store:
     def save(self, key, value, by=None):
         with self.lock:
             self.rows[key] = dict(value)
-            self.writes.append((key, dict(value), by))
+            # The worker's heartbeat (#977) is stamped on every enabled tick; it is not the
+            # activation these tests count.
+            if key != fw.HEARTBEAT_ROW_ID:
+                self.writes.append((key, dict(value), by))
         return {}
 
     def install(self, monkeypatch):

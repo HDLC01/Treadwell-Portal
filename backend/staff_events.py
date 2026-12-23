@@ -64,7 +64,21 @@ TYPES = (
     "followups_done",         # the estimator's "Follow-ups done" note (the Tell the estimator switch)
     "scope_decision",         # "Decide the other scopes": the first raise and each re-nag
     "approval_cleared",       # a Revision cleared an approval after the deposit was sent or paid
+    # #977, failures: what went wrong, so staff hear it on the bell instead of finding out later.
+    "delivery_failed",        # a proposal email reached fewer contacts than it was sent to
+    "email_bounced",          # Resend: a customer email bounced (matched to a proposal by address)
+    "email_complained",       # Resend: the customer marked our email as spam
+    "reply_email_failed",     # a staff reply was saved but its email did not reach every contact
+    "deposit_invoice_failed", # the automatic deposit invoice on approval failed
+    "contract_failed",        # the signed contract was not built, or built but not saved
+    "ach_refused",            # a customer's ACH payment was refused (bank key missing or bad)
+    "inbound_lost",           # a Customer's email that could not be fetched or filed
+    "team_email_failed",      # a team (roster) email that missed some of the team
+    "followup_email_failing", # the follow-up worker's customer emails failing several ticks running
 )
+# The types that may be about no one proposal: written with an empty proposal id, and the tool
+# shows them on a System card (portal_staff_events.proposal_id is NOT NULL, so '' and no DDL).
+SYSTEM_TYPES = ("inbound_lost", "team_email_failed", "followup_email_failing")
 ACTORS = ("customer", "staff", "system")
 _DETAIL_TEXT_MAX = 600
 
@@ -106,7 +120,7 @@ def record(proposal_id: Optional[str], event_type: str, *, actor_kind: str = "sy
            occurred_at: Optional[datetime] = None) -> bool:
     """Write one outbox row. Answers whether it was written. Never raises (see the docstring)."""
     pid = str(proposal_id or "").strip()
-    if not pid or event_type not in TYPES:
+    if event_type not in TYPES or (not pid and event_type not in SYSTEM_TYPES):
         log.warning("staff event not written: unknown type %r or no proposal", event_type)
         return False
     try:

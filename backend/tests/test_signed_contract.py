@@ -360,6 +360,42 @@ def test_the_approval_survives_the_contract_store_failing(portal):
     assert staff["attachments"], "the built contract was thrown away because storing it failed"
 
 
+# ── the bell hears it (#977) ──────────────────────────────────────────────────
+# A contract not built, or built and not saved, is the bell's Urgent "signed contract not built /
+# not saved" for the admin and the estimator, emailed even at night. Once per approval and step.
+def test_a_contract_the_renderer_refused_is_a_not_built_row(portal, outbox):
+    def _refuse(pdf, cert, **k):
+        raise signing.ContractUnavailable("proposal tool returned 502: template missing")
+    portal.state["render"] = _refuse
+    _approve(portal)
+    rows = [e for e in outbox if e["event_type"] == "contract_failed"]
+    assert [(e["proposal_id"], e["detail"], e["event_key"]) for e in rows] == [
+        (PID, {"step": "not_built"}, "contract_failed:%s:77:not_built" % PID)]
+    assert rows[0]["actor_kind"] == "system"
+
+
+def test_a_contract_the_database_refused_is_a_not_saved_row(portal, outbox):
+    portal.monkeypatch.setattr(
+        main.db, "upsert_signed_contract",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("relation does not exist")))
+    _approve(portal)
+    assert [e["detail"] for e in outbox if e["event_type"] == "contract_failed"] == [
+        {"step": "not_saved"}]
+
+
+def test_a_contract_with_no_approval_row_to_hang_it_on_is_not_saved(outbox):
+    pdf, err = main._store_signed_contract("p-x", None, {}, b"")
+    assert [(e["detail"]["step"], e["event_key"]) for e in outbox
+            if e["event_type"] == "contract_failed"][-1] == ("not_saved",
+                                                             "contract_failed:p-x:none:not_saved")
+
+
+def test_a_contract_that_was_built_and_stored_writes_no_failure(portal, outbox):
+    _approve(portal)
+    assert portal.calls["contracts"][0]["pdf"], "the test proved nothing: nothing was built"
+    assert [e for e in outbox if e["event_type"] == "contract_failed"] == []
+
+
 def test_a_failed_build_never_surfaces_to_the_customer_as_an_error(portal):
     """Not merely a 200: the body must not carry an error the page would render. The customer
     approved; the renderer's problem is ours."""
